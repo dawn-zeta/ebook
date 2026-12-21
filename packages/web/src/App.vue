@@ -28,6 +28,7 @@ onMounted(async () => {
           <RouterLink to="/sources">书源与登录</RouterLink>
           <RouterLink to="/policy">请求策略</RouterLink>
           <RouterLink to="/backup">备份与恢复</RouterLink>
+          <RouterLink to="/update">检查更新</RouterLink>
         </nav>
       </div>
     </header>

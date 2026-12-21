@@ -2,7 +2,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import Fastify, { type FastifyReply, type FastifyRequest } from 'fastify';
 import fastifyStatic from '@fastify/static';
-import { BACKUP_DIR, DATA_DIR, DOWNLOAD_DIR, HOST, PORT, ROOT_DIR, WEB_DIST } from './config.ts';
+import { APP_VERSION, BACKUP_DIR, DATA_DIR, DOWNLOAD_DIR, HOST, PORT, ROOT_DIR, WEB_DIST } from './config.ts';
 import { AppDb, type ReaderProgress } from './db.ts';
 import { SourceError } from './errors.ts';
 import { HttpClient } from './http-client.ts';
@@ -12,6 +12,8 @@ import { SourceRegistry } from './registry.ts';
 import { Downloader, resolveDownloadFilePath } from './downloader.ts';
 import { loadPolicy, savePolicy, type Policy } from './policy.ts';
 import { exportBackup, parseBackup } from './backup.ts';
+import { checkForUpdate } from './update.ts';
+import { openExternalUrl } from './open-external.ts';
 
 const MIME: Record<string, string> = {
   '.epub': 'application/epub+zip',
@@ -159,11 +161,22 @@ async function main(): Promise<void> {
   app.get('/api/health', async () => ({
     ok: true,
     app: 'ebook',
-    version: '0.1.0',
+    version: APP_VERSION,
     browser: browser.availability(),
     activeWindow: registry.activeWindow(),
     webBuilt,
   }));
+
+  app.get('/api/update/check', async (request) => {
+    const q = request.query as { force?: string };
+    const force = q.force === '1' || q.force === 'true';
+    return { update: await checkForUpdate(http, force) };
+  });
+
+  app.post('/api/system/open-external', async (request) => {
+    const body = bodyAs<{ url: string }>(request);
+    return { opened: true, url: openExternalUrl(body.url) };
+  });
 
   app.get('/api/sources', async () => ({
     sources: registry.list(),

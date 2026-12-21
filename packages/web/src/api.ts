@@ -180,6 +180,28 @@ export interface BackupImportResult {
   exportedAt: string;
 }
 
+export interface UpdateAsset {
+  name: string;
+  downloadUrl: string;
+  size: number | null;
+}
+
+export interface UpdateInfo {
+  repo: string;
+  currentVersion: string;
+  latestVersion: string;
+  updateAvailable: boolean;
+  hasRelease: boolean;
+  releaseName: string;
+  releaseUrl: string;
+  releasePageUrl: string;
+  publishedAt: string;
+  notes: string;
+  asset: UpdateAsset | null;
+  checkedAt: number;
+  cached: boolean;
+}
+
 export class ApiError extends Error {
   code: string;
   status: number;

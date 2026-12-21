@@ -5,6 +5,7 @@ import DownloadsView from './views/DownloadsView.vue';
 import SourcesView from './views/SourcesView.vue';
 import PolicyView from './views/PolicyView.vue';
 import BackupView from './views/BackupView.vue';
+import UpdateView from './views/UpdateView.vue';
 import ReaderView from './views/ReaderView.vue';
 
 export const router = createRouter({
@@ -16,6 +17,7 @@ export const router = createRouter({
     { path: '/sources', name: 'sources', component: SourcesView },
     { path: '/policy', name: 'policy', component: PolicyView },
     { path: '/backup', name: 'backup', component: BackupView },
+    { path: '/update', name: 'update', component: UpdateView },
     { path: '/read/:id', name: 'reader', component: ReaderView },
     { path: '/:pathMatch(.*)*', redirect: '/' },
   ],

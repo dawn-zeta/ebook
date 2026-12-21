@@ -56,7 +56,7 @@ fs.cpSync(path.join(hostDir, 'src'), path.join(appDir, 'packages/host/src'), { r
 fs.cpSync(path.join(repoRoot, 'packages/sdk/src'), path.join(appDir, 'packages/sdk/src'), { recursive: true });
 fs.writeFileSync(
   path.join(appDir, 'packages/host/package.json'),
-  JSON.stringify({ name: '@ebook/host', version: '0.1.0', private: true, type: 'module' }, null, 2),
+  JSON.stringify({ name: '@ebook/host', version: hostPkg.version, private: true, type: 'module' }, null, 2),
 );
 
 console.log('[stage] 安装宿主生产依赖（仅 dependencies）…');
