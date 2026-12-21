@@ -193,6 +193,12 @@ class LocalServer(
                 writeJson(out, 200, obj("ok", true))
             }
 
+            path.endsWith("/policy") && path.startsWith("/api/sources/") && req.method == "PUT" -> {
+                if (!body.has("policy")) throw SourceError("NOT_CONFIGURED", "缺少 policy 字段（传 null 可恢复使用默认策略）")
+                val id = sourceId(path, "policy")
+                writeJson(out, 200, obj("source", registry.setSourcePolicy(id, body.get("policy"))))
+            }
+
             path.endsWith("/verify-session") && path.startsWith("/api/sources/") && req.method == "POST" ->
                 writeJson(out, 200, registry.verifySession(sourceId(path, "verify-session")))
 
@@ -316,7 +322,11 @@ class LocalServer(
 
             path == "/api/policy" && req.method == "GET" -> writeJson(out, 200, obj("policy", policyStore.current.toJson()))
 
-            path == "/api/policy" && req.method == "PUT" -> writeJson(out, 200, obj("policy", policyStore.update(body)))
+            path == "/api/policy" && req.method == "PUT" -> {
+                val updated = policyStore.update(body)
+                registry.clearHttpCache()
+                writeJson(out, 200, obj("policy", updated))
+            }
 
             path == "/api/backup/export" && req.method == "POST" ->
                 writeJson(out, 200, obj("backup", backupManager.export(body.str("password"), body.bool("includeSessions", false))))

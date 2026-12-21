@@ -1,5 +1,6 @@
 <script setup lang="ts">
 import { nextTick, onBeforeUnmount, onMounted, ref } from 'vue';
+import { RouterLink } from 'vue-router';
 import {
   api,
   errorMessage,
@@ -16,6 +17,8 @@ import {
   type LicenseCode,
   type SessionInfo,
   type SourceDefinition,
+  type SourceExportPackage,
+  type SourceImportResult,
   type SourceStatus,
 } from '../api';
 
@@ -216,6 +219,10 @@ const tokenDrafts = ref<Record<string, string>>({});
 const editor = ref<EditorState>(blankEditor());
 const editorRef = ref<HTMLElement | null>(null);
 const fileInputRef = ref<HTMLInputElement | null>(null);
+const packageInputRef = ref<HTMLInputElement | null>(null);
+const singleSourceInputRef = ref<HTMLInputElement | null>(null);
+const packageOverwrite = ref(true);
+const transferNotice = ref<{ kind: 'ok' | 'err'; text: string } | null>(null);
 const notice = ref<{ kind: 'ok' | 'err'; text: string } | null>(null);
 let timer: number | undefined;
 let noticeTimer: number | undefined;
@@ -259,6 +266,25 @@ function sessionClass(s: SourceStatus): string {
   if (s.session.loggedIn) return 'badge-ok';
   if (s.session.hasCookies || s.session.hasToken) return 'badge-warn';
   return 'badge-muted';
+}
+
+function hasSourcePolicy(s: SourceStatus): boolean {
+  return Boolean(s.policy && Object.keys(s.policy.override ?? {}).length > 0);
+}
+
+function sourcePolicySummary(s: SourceStatus): string {
+  const override = s.policy?.override ?? {};
+  const parts: string[] = [];
+  if (typeof override.userAgent === 'string' && override.userAgent) parts.push('自定义 UA');
+  if (typeof override.defaultRps === 'number') parts.push(`限速 ${override.defaultRps} 次/秒`);
+  if (typeof override.requestTimeoutMs === 'number') parts.push(`单次超时 ${override.requestTimeoutMs} 毫秒`);
+  if (typeof override.cacheTtlMs === 'number') parts.push(`缓存 ${override.cacheTtlMs} 毫秒`);
+  if (typeof override.maxRetries === 'number') parts.push(`重试 ${override.maxRetries} 次`);
+  if (Object.prototype.hasOwnProperty.call(override, 'proxy')) {
+    const proxy = override.proxy ?? '';
+    parts.push(proxy === '' ? '显式直连（不走默认代理）' : `代理 ${proxy}`);
+  }
+  return parts.join(' · ');
 }
 
 function purposeLabel(purpose: string): string {
@@ -910,6 +936,147 @@ async function restoreBuiltin() {
   }
 }
 
+function fileStamp(): string {
+  const d = new Date();
+  const pad = (n: number) => String(n).padStart(2, '0');
+  return `${d.getFullYear()}${pad(d.getMonth() + 1)}${pad(d.getDate())}-${pad(d.getHours())}${pad(d.getMinutes())}${pad(d.getSeconds())}`;
+}
+
+function exportSource(s: SourceStatus) {
+  void act(s.id, 'export', async () => {
+    const data = await api<SourceExportPackage>(`/api/sources/${encodeURIComponent(s.id)}/export`);
+    if (!data.sources?.length) throw new Error('没有可导出的书源内容');
+    const safeId = (data.sources[0].id || s.id).replace(/[^a-zA-Z0-9_-]/g, '_') || 'source';
+    const base = `ebook-source-${safeId}-${fileStamp()}`;
+    downloadJson(data, base);
+    setMsg(s.id, 'ok', `已导出单个书源「${s.name}」：${base}.json（含启停状态，不含登录会话、Cookie 与令牌）`);
+  });
+}
+
+async function exportSources() {
+  transferNotice.value = null;
+  busy.value = { ...busy.value, 'global:export': true };
+  try {
+    const data = await api<SourceExportPackage>('/api/sources/export');
+    if (!data.sources?.length) {
+      transferNotice.value = { kind: 'err', text: '当前没有可导出的书源' };
+      return;
+    }
+    downloadJson(data, `ebook-sources-${fileStamp()}`);
+    const skipped = data.skipped?.length ?? 0;
+    transferNotice.value = {
+      kind: skipped > 0 ? 'err' : 'ok',
+      text: `已一键导出全部 ${data.sources.length} 个书源${skipped > 0 ? `，另有 ${skipped} 个书源读取失败未导出：${data.skipped.slice(0, 5).map((s) => s.id).join('、')}${skipped > 5 ? ' 等' : ''}` : ''}`,
+    };
+  } catch (err) {
+    transferNotice.value = { kind: 'err', text: `导出失败：${errorMessage(err)}` };
+  } finally {
+    const next = { ...busy.value };
+    delete next['global:export'];
+    busy.value = next;
+  }
+}
+
+function isImporting(): boolean {
+  return Boolean(busy.value['global:import-all'] || busy.value['global:import-single']);
+}
+
+function countImportSources(parsed: unknown): { count?: number; error?: string } {
+  if (Array.isArray(parsed)) return { count: parsed.length };
+  if (!parsed || typeof parsed !== 'object') return { error: '书源文件必须是 JSON 对象或数组' };
+  const obj = parsed as Record<string, unknown>;
+  if (Array.isArray(obj.sources)) {
+    if (typeof obj.app === 'string' && obj.app !== 'ebook-sources') return { error: `不支持的书源包类型：${obj.app}` };
+    return { count: obj.sources.length };
+  }
+  return { count: 1 };
+}
+
+async function importSourceFile(file: File, singleOnly: boolean) {
+  transferNotice.value = null;
+  if (file.size > 4 * 1024 * 1024) {
+    transferNotice.value = { kind: 'err', text: '文件过大（上限 4 MB）' };
+    return;
+  }
+  const overwrite = packageOverwrite.value;
+  const busyKey = singleOnly ? 'global:import-single' : 'global:import-all';
+  const modeText = singleOnly ? '单个书源' : '书源文件';
+  try {
+    const text = await file.text();
+    let parsed: unknown;
+    try {
+      parsed = JSON.parse(text);
+    } catch (err) {
+      transferNotice.value = { kind: 'err', text: `导入文件的 JSON 语法错误：${(err as Error).message}` };
+      return;
+    }
+    if (singleOnly) {
+      const inspected = countImportSources(parsed);
+      if (inspected.error) {
+        transferNotice.value = { kind: 'err', text: inspected.error };
+        return;
+      }
+      if (inspected.count === 0) {
+        transferNotice.value = { kind: 'err', text: '书源文件中没有可导入的书源' };
+        return;
+      }
+      if ((inspected.count ?? 0) > 1) {
+        transferNotice.value = {
+          kind: 'err',
+          text: `该文件包含 ${inspected.count} 个书源；「导入单个书源」只接受单个书源，导入全部请点「一键导入全部书源」`,
+        };
+        return;
+      }
+    }
+    if (!window.confirm(`确定导入${modeText}「${file.name}」吗？${overwrite ? '同名书源会被覆盖。' : '同名书源将跳过。'}书源文件不包含登录会话、Cookie 与令牌。`)) return;
+    busy.value = { ...busy.value, [busyKey]: true };
+    const data = await api<SourceImportResult>('/api/sources/import', {
+      method: 'POST',
+      body: { payload: parsed, overwrite },
+    });
+    const summary = `新增 ${data.imported} 个，覆盖 ${data.updated} 个，跳过 ${data.skipped} 个，失败 ${data.failed.length} 个`;
+    const skippedText = data.skippedIds.length
+      ? `（同名已存在：${data.skippedIds.slice(0, 8).join('、')}${data.skippedIds.length > 8 ? ' 等' : ''}）`
+      : '';
+    const failedText = data.failed.length
+      ? `；失败详情：${data.failed.slice(0, 5).map((f) => `${f.id}（${f.message}）`).join('；')}${data.failed.length > 5 ? ' 等' : ''}`
+      : '';
+    transferNotice.value = {
+      kind: data.failed.length ? 'err' : 'ok',
+      text: `${singleOnly ? '单个书源导入完成' : '书源批量导入完成'}：${summary}${skippedText}${failedText}`,
+    };
+    await load(true);
+  } catch (err) {
+    transferNotice.value = { kind: 'err', text: `导入失败：${errorMessage(err)}` };
+  } finally {
+    const next = { ...busy.value };
+    delete next[busyKey];
+    busy.value = next;
+  }
+}
+
+function pickPackageFile() {
+  packageInputRef.value?.click();
+}
+
+function pickSingleSourceFile() {
+  singleSourceInputRef.value?.click();
+}
+
+async function onImportPackageFile(event: Event) {
+  const input = event.target as HTMLInputElement;
+  const file = input.files?.[0];
+  input.value = '';
+  if (file) await importSourceFile(file, false);
+}
+
+async function onImportSingleFile(event: Event) {
+  const input = event.target as HTMLInputElement;
+  const file = input.files?.[0];
+  input.value = '';
+  if (file) await importSourceFile(file, true);
+}
+
 onMounted(() => {
   void load();
   timer = window.setInterval(() => {
@@ -943,6 +1110,39 @@ onBeforeUnmount(() => {
         <button class="btn" @click="load()">刷新</button>
       </div>
     </div>
+
+    <section class="card transfer-card">
+      <div class="row-between transfer-row">
+        <div class="transfer-info">
+          <h2 class="browser-title">书源导出 / 导入</h2>
+          <div class="small muted">
+            单个书源：在下方书源卡片点「导出」保存为单个 JSON 文件，或点「导入单个书源」选择单个书源 / 插件 bundle 新增或覆盖。
+            全部书源：点「一键导出全部书源」打包全部书源的规则/门户 JSON、插件 manifest 与入口代码以及启停状态；点「一键导入全部书源」选择导出的书源包或书源数组一键恢复。登录会话、Cookie、令牌不会包含在导出文件中。
+          </div>
+        </div>
+        <div class="row transfer-actions">
+          <input ref="packageInputRef" type="file" accept=".json,application/json" class="hidden-file" @change="onImportPackageFile" />
+          <input ref="singleSourceInputRef" type="file" accept=".json,application/json" class="hidden-file" @change="onImportSingleFile" />
+          <label class="small transfer-check">
+            <input v-model="packageOverwrite" type="checkbox" :disabled="isImporting() || Boolean(busy['global:export'])" />
+            覆盖同名书源
+          </label>
+          <button class="btn btn-sm" :disabled="Boolean(busy['global:export']) || isImporting()" @click="exportSources">
+            {{ busy['global:export'] ? '导出中…' : '一键导出全部书源' }}
+          </button>
+          <button class="btn btn-sm" :disabled="isImporting() || Boolean(busy['global:export'])" @click="pickSingleSourceFile">
+            {{ busy['global:import-single'] ? '导入中…' : '导入单个书源' }}
+          </button>
+          <button class="btn btn-sm btn-primary" :disabled="isImporting() || Boolean(busy['global:export'])" @click="pickPackageFile">
+            {{ busy['global:import-all'] ? '导入中…' : '一键导入全部书源' }}
+          </button>
+        </div>
+      </div>
+      <div v-if="transferNotice" class="banner row-between" :class="transferNotice.kind === 'ok' ? 'ok-box' : 'error-box'">
+        <span>{{ transferNotice.text }}</span>
+        <button class="btn btn-sm" @click="transferNotice = null">关闭</button>
+      </div>
+    </section>
 
     <section v-if="browser" class="card browser-card">
       <div class="row-between">
@@ -1147,6 +1347,14 @@ onBeforeUnmount(() => {
           </div>
           <div class="row">
             <button class="btn btn-sm" :disabled="(editor.loadingDefinition && editor.originalId !== s.id) || isBusy(s.id, 'delete')" @click="openEdit(s)">编辑</button>
+            <button
+              class="btn btn-sm"
+              :disabled="isBusy(s.id, 'export') || isBusy(s.id, 'delete')"
+              title="导出该书源为单个 JSON 文件（含启停状态，不含登录会话、Cookie 与令牌）"
+              @click="exportSource(s)"
+            >
+              {{ isBusy(s.id, 'export') ? '导出中…' : '导出' }}
+            </button>
             <button class="btn btn-danger btn-sm" :disabled="isBusy(s.id, 'delete')" @click="removeSource(s)">
               {{ isBusy(s.id, 'delete') ? '删除中…' : '删除' }}
             </button>
@@ -1165,6 +1373,19 @@ onBeforeUnmount(() => {
           <template v-if="s.homepage"> · <a :href="s.homepage" target="_blank" rel="noopener noreferrer">打开官网</a></template>
         </div>
         <p v-if="s.licenseNote" class="small muted">许可说明：{{ s.licenseNote }}</p>
+
+        <div class="row policy-line">
+          <span class="label">请求策略</span>
+          <span class="badge" :class="hasSourcePolicy(s) ? 'badge-purple' : 'badge-muted'">
+            {{ hasSourcePolicy(s) ? '书源独立策略' : '使用默认策略' }}
+          </span>
+          <span class="small muted">
+            {{ hasSourcePolicy(s) ? sourcePolicySummary(s) : '未单独设置，按默认策略执行' }}
+          </span>
+          <RouterLink class="btn btn-sm" :to="{ path: '/policy', query: { source: s.id } }">
+            {{ hasSourcePolicy(s) ? '编辑请求策略' : '单独设置请求策略' }}
+          </RouterLink>
+        </div>
 
         <div v-if="s.errors?.length" class="error-box small">
           <div v-for="(e, i) in s.errors" :key="i">加载错误：{{ e }}</div>
@@ -1289,6 +1510,41 @@ onBeforeUnmount(() => {
   margin-bottom: 14px;
 }
 
+.transfer-card {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  margin-bottom: 14px;
+}
+
+.transfer-row {
+  align-items: flex-start;
+  flex-wrap: wrap;
+  gap: 12px;
+}
+
+.transfer-info {
+  flex: 1 1 360px;
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  line-height: 1.65;
+}
+
+.transfer-actions {
+  gap: 6px;
+  flex-wrap: wrap;
+  align-items: center;
+}
+
+.transfer-check {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  white-space: nowrap;
+}
+
 .browser-title {
   font-family: Georgia, 'Songti SC', 'SimSun', serif;
   font-size: 18px;
@@ -1359,6 +1615,12 @@ onBeforeUnmount(() => {
 .desc {
   color: var(--ink-soft);
   font-size: 13px;
+}
+
+.policy-line {
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
 }
 
 .session-block {

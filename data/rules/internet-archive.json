@@ -3,14 +3,22 @@
   "name": "互联网档案馆（Internet Archive）",
   "version": "1.0.0",
   "type": "rule",
-  "description": "Internet Archive 公开高级检索接口，检索其馆藏文本（公版与可借阅图书、杂志、报纸等），提供官网详情与阅读入口。",
+  "description": "Internet Archive 公开高级检索接口，检索其馆藏文本（公版与可借阅图书、杂志、报纸等），提供官网详情与阅读入口。如直连不可达，可在「请求策略」中配置代理。",
   "homepage": "https://archive.org/",
   "license": "external",
   "licenseNote": "馆藏包含公版、开放获取与需借阅的版权图书，具体版权与使用条款以 archive.org 页面为准；本规则仅提供检索与官网入口。",
-  "domains": ["archive.org"],
-  "rateLimit": { "rps": 0.5 },
-  "headers": { "Accept": "application/json" },
-  "auth": { "type": "none" },
+  "domains": [
+    "archive.org"
+  ],
+  "rateLimit": {
+    "rps": 0.5
+  },
+  "headers": {
+    "Accept": "application/json"
+  },
+  "auth": {
+    "type": "none"
+  },
   "experimental": true,
   "timeoutMs": 15000,
   "search": {
@@ -30,5 +38,6 @@
   "templates": {
     "detail": "https://archive.org/details/{id}",
     "reader": "https://archive.org/details/{id}"
-  }
+  },
+  "defaultEnabled": true
 }

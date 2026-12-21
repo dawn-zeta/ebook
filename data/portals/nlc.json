@@ -9,6 +9,8 @@
   "licenseNote": "馆藏数字资源受图书馆许可协议约束，需本人读者证/账号登录并按官方规则使用",
   "domains": ["www.nlc.cn", "nlc.cn", "read.nlc.cn", "opac.nlc.cn", "find.nlc.cn"],
   "experimental": true,
+  "searchPriority": -50,
+  "defaultEnabled": true,
   "auth": {
     "type": "browser-session",
     "loginUrl": "https://www.nlc.cn/",
@@ -17,6 +19,6 @@
   "search": {
     "url": "https://www.nlc.cn/",
     "webOnly": true,
-    "note": "国家数字图书馆的检索与馆外访问需在官网登录后进行，本软件提供登录窗口与官网入口"
+    "note": "国家数字图书馆的检索与馆外访问需在官网登录后进行，本软件仅提供登录窗口与官网入口；如需免登录检索古籍原文，请使用内置书源「中华古籍智慧化服务平台（国家图书馆）」"
   }
 }

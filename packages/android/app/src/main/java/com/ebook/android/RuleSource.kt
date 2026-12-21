@@ -49,7 +49,7 @@ class RuleSource(
         val headers = mergedHeaders(searchSpec.get("headers")?.takeIf { it.isJsonObject }?.asJsonObject)
         val body = searchSpec.get("body")?.takeIf { it.isJsonPrimitive }?.asStringOrNull()?.let { fill(it, keyword, page) }
         val mode = searchSpec.str("mode", guessMode(url)).lowercase()
-        val res = httpClient.fetch(url = url, method = method, headers = headers, body = body, timeoutMs = timeoutMs)
+        val res = httpClient.fetch(url = url, method = method, headers = headers, body = body, timeoutMs = timeoutMs, sourceId = id)
         if (res.status >= 400) throw SourceError("HTTP", "书源返回 HTTP ${res.status}", res.status)
         val text = res.body.toString(StandardCharsets.UTF_8)
         val items = if (mode == "json") jsonItems(text) else htmlItems(text)

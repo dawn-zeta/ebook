@@ -4,6 +4,7 @@ import { useRoute, useRouter, RouterLink } from 'vue-router';
 import {
   api,
   errorMessage,
+  formatBytes,
   LICENSE_LABEL,
   SOURCE_TYPE_LABEL,
   type Book,
@@ -19,11 +20,27 @@ interface SourceChip {
   type: SourceSearchStatus['type'];
   category: 'book' | 'paper';
   experimental?: boolean;
+  priority?: number;
   status: SourceSearchStatus['status'] | 'pending';
   count: number;
   elapsedMs?: number;
   message?: string;
+  hasMore?: boolean;
 }
+
+interface CachedSearch {
+  savedAt: number;
+  books: Book[];
+  sourceChips: SourceChip[];
+  resultTab: 'book' | 'paper';
+  tabManual: boolean;
+  otherExpanded: boolean | null;
+  finished: boolean;
+}
+
+type ResultRow =
+  | { kind: 'book'; book: Book }
+  | { kind: 'other-header'; count: number };
 
 type SearchStreamEvent =
   | {
@@ -36,6 +53,7 @@ type SearchStreamEvent =
         type: SourceSearchStatus['type'];
         category: 'book' | 'paper';
         experimental?: boolean;
+        priority?: number;
       }>;
     }
   | { type: 'source'; status: SourceSearchStatus; books: Book[] }
@@ -55,13 +73,22 @@ const books = ref<Book[]>([]);
 const sourceChips = ref<SourceChip[]>([]);
 const resultTab = ref<'book' | 'paper'>('book');
 const tabManual = ref(false);
+const otherExpanded = ref<boolean | null>(null);
 const sourceMap = ref<Record<string, SourceStatus>>({});
 const failedCovers = ref<Record<string, boolean>>({});
 const busyDownload = ref('');
 const downloadFeedback = ref<Record<string, string>>({});
+const busySave = ref('');
+const saveFeedback = ref<Record<string, string>>({});
+const saveError = ref<Record<string, string>>({});
+const savedLibraryIds = ref<Record<string, string>>({});
 const portalFeedback = ref<Record<string, string>>({});
 const portalError = ref<Record<string, string>>({});
 const busyPortal = ref('');
+const SEARCH_CACHE_TTL_MS = 5 * 60 * 1000;
+const SEARCH_CACHE_MAX_ENTRIES = 30;
+const searchCache = new Map<string, CachedSearch>();
+let forceNextSearch = false;
 let controller: AbortController | null = null;
 
 const STATUS_LABEL: Record<SourceSearchStatus['status'], string> = {
@@ -142,7 +169,8 @@ function canBrowserLogin(sourceId: string): boolean {
 }
 
 function readUrl(book: Book): string {
-  return book.onlineReadUrl || book.links[0]?.url || '';
+  if (book.onlineReadUrl) return book.onlineReadUrl;
+  return book.portal ? '' : book.links[0]?.url || '';
 }
 
 function sourceCategory(sourceId: string): 'book' | 'paper' {
@@ -151,19 +179,53 @@ function sourceCategory(sourceId: string): 'book' | 'paper' {
   return sourceMap.value[sourceId]?.category === 'paper' ? 'paper' : 'book';
 }
 
+function sourcePriority(sourceId: string): number {
+  const chip = sourceChips.value.find((c) => c.sourceId === sourceId);
+  if (chip && typeof chip.priority === 'number') return chip.priority;
+  const priority = sourceMap.value[sourceId]?.searchPriority;
+  return typeof priority === 'number' && Number.isFinite(priority) ? priority : 0;
+}
+
 const bookResults = computed(() => books.value.filter((b) => sourceCategory(b.sourceId) !== 'paper'));
 const paperResults = computed(() => books.value.filter((b) => sourceCategory(b.sourceId) === 'paper'));
-const visibleBooks = computed(() => (resultTab.value === 'paper' ? paperResults.value : bookResults.value));
+const primaryBookResults = computed(() => bookResults.value.filter((b) => sourcePriority(b.sourceId) >= 0));
+const secondaryBookResults = computed(() => bookResults.value.filter((b) => sourcePriority(b.sourceId) < 0));
+const visibleCount = computed(() =>
+  resultTab.value === 'paper' ? paperResults.value.length : bookResults.value.length,
+);
+const showOther = computed(() => otherExpanded.value ?? primaryBookResults.value.length === 0);
+const displayedRows = computed<ResultRow[]>(() => {
+  if (resultTab.value === 'paper') return paperResults.value.map((book) => ({ kind: 'book', book }));
+  const rows: ResultRow[] = primaryBookResults.value.map((book) => ({ kind: 'book', book }));
+  if (secondaryBookResults.value.length > 0) {
+    rows.push({ kind: 'other-header', count: secondaryBookResults.value.length });
+    if (showOther.value) {
+      for (const book of secondaryBookResults.value) rows.push({ kind: 'book', book });
+    }
+  }
+  return rows;
+});
+
+function toggleOther() {
+  otherExpanded.value = !showOther.value;
+}
 
 function selectTab(tab: 'book' | 'paper') {
   resultTab.value = tab;
   tabManual.value = true;
 }
 
-const notableSources = computed(() =>
-  sourceChips.value.filter((s) => s.status !== 'pending' && s.status !== 'ok' && s.status !== 'empty'),
+const disabledChips = computed(() =>
+  sourceChips.value.filter((s) => s.status === 'skipped' && s.message === '已禁用'),
 );
-const pendingCount = computed(() => sourceChips.value.filter((s) => s.status === 'pending').length);
+const visibleChips = computed(() =>
+  sourceChips.value.filter((s) => !(s.status === 'skipped' && s.message === '已禁用')),
+);
+const notableSources = computed(() =>
+  visibleChips.value.filter((s) => s.status !== 'pending' && s.status !== 'ok' && s.status !== 'empty'),
+);
+const pendingCount = computed(() => visibleChips.value.filter((s) => s.status === 'pending').length);
+const hasMoreResults = computed(() => sourceChips.value.some((s) => s.status === 'ok' && s.hasMore));
 
 async function loadSources() {
   try {
@@ -176,7 +238,66 @@ async function loadSources() {
   }
 }
 
-async function runSearch(q: string, p: number) {
+function searchCacheKey(q: string, p: number): string {
+  return `${q}\u0000${p}`;
+}
+
+function resetTransientSearchState(): void {
+  failedCovers.value = {};
+  downloadFeedback.value = {};
+  saveFeedback.value = {};
+  saveError.value = {};
+  savedLibraryIds.value = {};
+  portalFeedback.value = {};
+  portalError.value = {};
+}
+
+function saveSearchCache(q: string, p: number): void {
+  const key = searchCacheKey(q, p);
+  searchCache.delete(key);
+  searchCache.set(key, {
+    savedAt: Date.now(),
+    books: books.value.slice(),
+    sourceChips: sourceChips.value.map((s) => ({ ...s })),
+    resultTab: resultTab.value,
+    tabManual: tabManual.value,
+    otherExpanded: otherExpanded.value,
+    finished: finished.value,
+  });
+  while (searchCache.size > SEARCH_CACHE_MAX_ENTRIES) {
+    const oldest = searchCache.keys().next().value;
+    if (oldest === undefined) break;
+    searchCache.delete(oldest);
+  }
+}
+
+function restoreSearchCache(q: string, p: number): boolean {
+  const key = searchCacheKey(q, p);
+  const cached = searchCache.get(key);
+  if (!cached) return false;
+  if (Date.now() - cached.savedAt > SEARCH_CACHE_TTL_MS) {
+    searchCache.delete(key);
+    return false;
+  }
+  if (controller) {
+    controller.abort();
+    controller = null;
+  }
+  loading.value = false;
+  error.value = '';
+  hasSearch.value = true;
+  finished.value = cached.finished;
+  books.value = cached.books.slice();
+  sourceChips.value = cached.sourceChips.map((s) => ({ ...s }));
+  resultTab.value = cached.resultTab;
+  tabManual.value = cached.tabManual;
+  otherExpanded.value = cached.otherExpanded;
+  resetTransientSearchState();
+  return true;
+}
+
+async function runSearch(q: string, p: number, force = false) {
+  if (!force && restoreSearchCache(q, p)) return;
   if (controller) controller.abort();
   const ctrl = new AbortController();
   controller = ctrl;
@@ -188,21 +309,28 @@ async function runSearch(q: string, p: number) {
   sourceChips.value = [];
   resultTab.value = 'book';
   tabManual.value = false;
-  failedCovers.value = {};
-  downloadFeedback.value = {};
-  portalFeedback.value = {};
-  portalError.value = {};
+  otherExpanded.value = null;
+  resetTransientSearchState();
 
   const applyEvent = (evt: SearchStreamEvent) => {
     if (controller !== ctrl) return;
     if (evt.type === 'start') {
-      sourceChips.value = evt.sources.map((s) => ({ ...s, status: 'pending' as const, count: 0 }));
+      sourceChips.value = evt.sources.map((s) => ({
+        ...s,
+        priority: typeof s.priority === 'number' ? s.priority : 0,
+        status: 'pending' as const,
+        count: 0,
+      }));
       return;
     }
     if (evt.type === 'source') {
       const next = sourceChips.value.slice();
       const idx = next.findIndex((s) => s.sourceId === evt.status.sourceId);
-      const chip: SourceChip = { ...evt.status, experimental: evt.status.experimental ?? next[idx]?.experimental };
+      const chip: SourceChip = {
+        ...evt.status,
+        priority: evt.status.priority ?? next[idx]?.priority ?? 0,
+        experimental: evt.status.experimental ?? next[idx]?.experimental,
+      };
       if (idx >= 0) next[idx] = chip;
       else next.push(chip);
       sourceChips.value = next;
@@ -278,6 +406,8 @@ async function runSearch(q: string, p: number) {
       loading.value = false;
       if (error.value) {
         sourceChips.value = sourceChips.value.map((s) => (s.status === 'pending' ? { ...s, status: 'error', message: '请求中断，未返回结果' } : s));
+      } else if (finished.value) {
+        saveSearchCache(q, p);
       }
     }
   }
@@ -286,10 +416,16 @@ async function runSearch(q: string, p: number) {
 function submit() {
   const q = keywordInput.value.trim();
   if (!q) return;
-  router.push({ path: '/', query: q === keyword.value && page.value === 1 ? { q, _t: String(Date.now()) } : { q } });
   if (q === keyword.value && page.value === 1) {
-    void runSearch(q, 1);
+    router.push({ path: '/', query: { q, _t: String(Date.now()) } });
+    void runSearch(q, 1, true);
+    return;
   }
+  forceNextSearch = true;
+  router.push({
+    path: '/',
+    query: q === keyword.value ? { q, _t: String(Date.now()) } : { q },
+  });
 }
 
 function goPage(n: number) {
@@ -314,6 +450,32 @@ async function downloadBook(book: Book, opt: DownloadOption) {
     downloadFeedback.value = { ...downloadFeedback.value, [book.id]: `下载失败：${errorMessage(err)}` };
   } finally {
     busyDownload.value = '';
+  }
+}
+
+async function saveReadable(book: Book) {
+  const url = readUrl(book);
+  if (!url) return;
+  busySave.value = book.id;
+  saveFeedback.value = { ...saveFeedback.value, [book.id]: '' };
+  saveError.value = { ...saveError.value, [book.id]: '' };
+  try {
+    const data = await api<{
+      download: { id: string; format: string; bytes: number };
+      libraryItem: { id: string; format: string };
+    }>(`/api/sources/${encodeURIComponent(book.sourceId)}/online-read/download`, {
+      method: 'POST',
+      body: { url, bookId: book.id, title: book.title, authors: book.authors },
+    });
+    savedLibraryIds.value = { ...savedLibraryIds.value, [book.id]: data.libraryItem.id };
+    saveFeedback.value = {
+      ...saveFeedback.value,
+      [book.id]: `已保存到图书馆（${data.libraryItem.format.toUpperCase()}，${formatBytes(data.download.bytes)}）`,
+    };
+  } catch (err) {
+    saveError.value = { ...saveError.value, [book.id]: `下载失败：${errorMessage(err)}` };
+  } finally {
+    busySave.value = '';
   }
 }
 
@@ -348,15 +510,17 @@ async function openLogin(book: Book) {
 }
 
 watch(
-  () => [route.query.q, route.query.page],
+  [() => route.query.q, () => route.query.page],
   async () => {
     const q = typeof route.query.q === 'string' ? route.query.q.trim() : '';
     const p = Math.max(1, Math.min(20, Number.parseInt(String(route.query.page ?? '1'), 10) || 1));
     keyword.value = q;
     keywordInput.value = q;
     page.value = p;
+    const force = forceNextSearch;
+    forceNextSearch = false;
     if (q) {
-      await runSearch(q, p);
+      await runSearch(q, p, force);
     } else {
       if (controller) {
         controller.abort();
@@ -388,7 +552,7 @@ onBeforeUnmount(() => {
       <div>
         <h1>搜索图书与论文</h1>
         <div class="sub">
-          聚合公版图书、开放获取图书、论文/预印本与国内官网/图书馆入口；图书与论文分开显示，可随时切换。带有下载选项的结果可直接下载，其余来源可在应用内在线阅读官网页面，需要登录的站点可打开官网登录。
+          优先聚合公共图书馆与公版/开放获取来源（国家图书馆中华古籍智慧化服务平台、识典古籍、公版书与开放获取书库）以及论文/预印本；图书与论文分开显示，可随时切换。带有下载选项的结果可直接下载，只提供在线阅读的结果可点击「下载内容」生成 PDF 保存到图书馆，也可在应用内在线阅读原文。受版权保护的商业在线书城（如微信读书）默认启用，结果仅在「其他在线渠道」折叠区单独汇总，不占用公共书源主列表。
         </div>
       </div>
     </div>
@@ -398,27 +562,30 @@ onBeforeUnmount(() => {
         v-model="keywordInput"
         class="input"
         type="search"
-        placeholder="输入书名、作者或关键词，例如：Alice / 鲁迅 / 社会学"
+        placeholder="输入书名、作者或关键词，例如：史记 / 项羽 / 鲁迅 / 社会学"
         aria-label="搜索关键词"
       />
       <button class="btn btn-primary" type="submit" :disabled="!keywordInput.trim()">
-        {{ loading ? '搜索中…' : '搜索' }}
+        {{ loading ? (page > 1 ? '载入中…' : '搜索中…') : '搜索' }}
       </button>
     </form>
 
     <template v-if="hasSearch">
       <div v-if="sourceChips.length" class="source-strip">
         <span class="muted small">
-          各书源状态{{ loading ? `（已完成 ${sourceChips.length - pendingCount}/${sourceChips.length}）` : '' }}：
+          各书源状态{{ loading && visibleChips.length ? `（已完成 ${visibleChips.length - pendingCount}/${visibleChips.length}）` : '' }}：
         </span>
         <span
-          v-for="s in sourceChips"
+          v-for="s in visibleChips"
           :key="s.sourceId"
           class="badge"
           :class="statusClass(s.status, s.message)"
           :title="chipTitle(s)"
         >
           {{ s.name }} · {{ chipText(s) }}
+        </span>
+        <span v-if="disabledChips.length" class="small muted">
+          另有 {{ disabledChips.length }} 个已停用书源未参与检索（可在「书源与登录」中按需启用）
         </span>
       </div>
 
@@ -432,7 +599,7 @@ onBeforeUnmount(() => {
 
       <div v-if="loading && books.length === 0 && !error" class="card loading-card">
         <span class="spin"></span>
-        正在并行检索各书源，哪个先返回就先展示，无需等待全部完成…
+        {{ page > 1 ? `正在载入第 ${page} 页，向各书源请求该页结果…` : '正在并行检索各书源，哪个先返回就先展示，无需等待全部完成…' }}
       </div>
 
       <div v-if="loading && books.length > 0 && pendingCount > 0" class="stream-status small muted">
@@ -464,10 +631,10 @@ onBeforeUnmount(() => {
         >
           论文 <span class="result-count">{{ paperResults.length }}</span>
         </button>
-        <span class="small muted tabs-hint">论文来自 arXiv / OpenAlex / DOAJ 等论文类书源，其余为图书类书源</span>
+        <span class="small muted tabs-hint">论文来自 arXiv / OpenAlex / DOAJ 等论文类书源；图书优先展示公共图书馆与公版/开放获取来源</span>
       </div>
 
-      <div v-if="books.length > 0 && visibleBooks.length === 0" class="card empty">
+      <div v-if="books.length > 0 && visibleCount === 0" class="card empty">
         <h3>{{ resultTab === 'paper' ? '论文类书源暂无结果' : '图书类书源暂无结果' }}</h3>
         <p v-if="resultTab === 'paper'">
           当前关键词下没有检索到论文，可切换到
@@ -481,95 +648,146 @@ onBeforeUnmount(() => {
         </p>
       </div>
 
-      <div v-if="visibleBooks.length > 0" class="book-list">
-        <article v-for="book in visibleBooks" :key="`${book.sourceId}|${book.id}`" class="card book-card">
-          <div class="cover-wrap">
-            <img
-              v-if="book.cover && !failedCovers[book.id]"
-              :src="book.cover"
-              :alt="book.title"
-              loading="lazy"
-              @error="failedCovers = { ...failedCovers, [book.id]: true }"
-            />
-            <div v-else class="cover-placeholder">{{ book.title.slice(0, 1) }}</div>
-          </div>
-
-          <div class="book-body">
-            <div class="book-title-row">
-              <h3>{{ book.title }}</h3>
-              <span class="badge badge-info">{{ sourceName(book.sourceId) }}</span>
-              <span class="badge badge-muted">{{ SOURCE_TYPE_LABEL[sourceMap[book.sourceId]?.type] || book.sourceId }}</span>
-              <span class="badge" :class="licenseClass(book.license)">{{ LICENSE_LABEL[book.license] || book.license }}</span>
-              <span v-if="sourceMap[book.sourceId]?.experimental" class="badge badge-warn" title="该源为实验性接入，字段或搜索效果可能有偏差">实验性</span>
+      <div v-if="displayedRows.length > 0" class="book-list">
+        <template
+          v-for="row in displayedRows"
+          :key="row.kind === 'book' ? `${row.book.sourceId}|${row.book.id}` : 'other-header'"
+        >
+          <button
+            v-if="row.kind === 'other-header'"
+            type="button"
+            class="other-channel-toggle"
+            :aria-expanded="showOther"
+            @click="toggleOther"
+          >
+            <span class="other-channel-title">其他在线渠道（{{ row.count }}）</span>
+            <span class="small muted">受版权保护的商业在线书城等次级渠道单独汇总，不占用公共书源主列表</span>
+            <span class="other-channel-action">{{ showOther ? '收起 ▴' : '展开查看 ▾' }}</span>
+          </button>
+          <article v-else class="card book-card">
+            <div class="cover-wrap">
+              <img
+                v-if="row.book.cover && !failedCovers[row.book.id]"
+                :src="row.book.cover"
+                :alt="row.book.title"
+                loading="lazy"
+                @error="failedCovers = { ...failedCovers, [row.book.id]: true }"
+              />
+              <div v-else class="cover-placeholder">{{ row.book.title.slice(0, 1) }}</div>
             </div>
 
-            <div class="book-meta">
-              <span v-if="book.authors?.length">{{ book.authors.join(' / ') }}</span>
-              <span v-if="book.year">{{ book.year }}</span>
-              <span v-if="book.language">{{ book.language }}</span>
-            </div>
+            <div class="book-body">
+              <div class="book-title-row">
+                <h3>{{ row.book.title }}</h3>
+                <span class="badge badge-info">{{ sourceName(row.book.sourceId) }}</span>
+                <span class="badge badge-muted">{{ SOURCE_TYPE_LABEL[sourceMap[row.book.sourceId]?.type] || row.book.sourceId }}</span>
+                <span class="badge" :class="licenseClass(row.book.license)">{{ LICENSE_LABEL[row.book.license] || row.book.license }}</span>
+                <span v-if="sourceMap[row.book.sourceId]?.experimental" class="badge badge-warn" title="该源为实验性接入，字段或搜索效果可能有偏差">实验性</span>
+              </div>
 
-            <p v-if="book.description" class="book-desc" :title="book.description">{{ book.description }}</p>
-            <p v-if="book.licenseNote" class="small muted">{{ book.licenseNote }}</p>
+              <div class="book-meta">
+                <span v-if="row.book.authors?.length">{{ row.book.authors.join(' / ') }}</span>
+                <span v-if="row.book.year">{{ row.book.year }}</span>
+                <span v-if="row.book.language">{{ row.book.language }}</span>
+              </div>
 
-            <div class="book-actions">
-              <template v-if="book.downloads.length">
+              <p v-if="row.book.description" class="book-desc" :title="row.book.description">{{ row.book.description }}</p>
+              <p v-if="row.book.licenseNote" class="small muted">{{ row.book.licenseNote }}</p>
+
+              <div class="book-actions">
+                <template v-if="row.book.downloads.length">
+                  <button
+                    v-for="opt in row.book.downloads"
+                    :key="opt.format"
+                    class="btn btn-primary btn-sm"
+                    :disabled="busyDownload === `${row.book.id}|${opt.format}`"
+                    @click="downloadBook(row.book, opt)"
+                  >
+                    {{ busyDownload === `${row.book.id}|${opt.format}` ? '提交中…' : `下载 ${(opt.label || opt.format).toUpperCase()}` }}
+                  </button>
+                </template>
+
                 <button
-                  v-for="opt in book.downloads"
-                  :key="opt.format"
+                  v-if="readUrl(row.book) && !row.book.downloads.length"
                   class="btn btn-primary btn-sm"
-                  :disabled="busyDownload === `${book.id}|${opt.format}`"
-                  @click="downloadBook(book, opt)"
+                  :disabled="busySave === row.book.id"
+                  title="读取在线阅读内容并生成 PDF（浏览器不可用时保存为 HTML）加入图书馆"
+                  @click="saveReadable(row.book)"
                 >
-                  {{ busyDownload === `${book.id}|${opt.format}` ? '提交中…' : `下载 ${(opt.label || opt.format).toUpperCase()}` }}
+                  {{ busySave === row.book.id ? '保存中…' : '下载内容' }}
                 </button>
-              </template>
 
-              <button
-                v-if="readUrl(book)"
-                class="btn btn-sm"
-                :class="{ 'btn-primary': !book.downloads.length }"
-                title="在应用内直接阅读官网页面，无需打开浏览器"
-                @click="readOnline(book)"
-              >
-                在线阅读
-              </button>
-              <button
-                v-if="canBrowserLogin(book.sourceId)"
-                class="btn btn-sm"
-                :disabled="busyPortal === `login|${book.id}`"
-                @click="openLogin(book)"
-              >
-                {{ busyPortal === `login|${book.id}` ? '打开中…' : '打开官网登录' }}
-              </button>
+                <button
+                  v-if="readUrl(row.book)"
+                  class="btn btn-sm"
+                  title="在应用内直接阅读官网页面，无需打开浏览器"
+                  @click="readOnline(row.book)"
+                >
+                  在线阅读
+                </button>
+                <button
+                  v-if="canBrowserLogin(row.book.sourceId)"
+                  class="btn btn-sm"
+                  :disabled="busyPortal === `login|${row.book.id}`"
+                  @click="openLogin(row.book)"
+                >
+                  {{ busyPortal === `login|${row.book.id}` ? '打开中…' : '打开官网登录' }}
+                </button>
 
-              <a v-for="link in book.links" :key="link.url" class="btn btn-sm" :href="link.url" target="_blank" rel="noopener noreferrer">
-                {{ link.label }}
-              </a>
+                <a
+                  v-for="link in row.book.links"
+                  :key="link.url"
+                  class="btn btn-sm"
+                  :href="link.url"
+                  target="_blank"
+                  rel="noopener noreferrer"
+                >
+                  {{ link.label }}
+                </a>
+              </div>
+
+              <div v-if="downloadFeedback[row.book.id]" class="ok-box small">
+                {{ downloadFeedback[row.book.id] }}
+                <RouterLink to="/downloads" class="feedback-link">查看下载进度 →</RouterLink>
+              </div>
+              <div v-if="saveFeedback[row.book.id]" class="ok-box small">
+                {{ saveFeedback[row.book.id] }}
+                <RouterLink
+                  v-if="savedLibraryIds[row.book.id]"
+                  :to="`/read/${savedLibraryIds[row.book.id]}`"
+                  class="feedback-link"
+                >
+                  立即阅读 →
+                </RouterLink>
+                <RouterLink to="/library" class="feedback-link">去图书馆 →</RouterLink>
+              </div>
+              <div v-if="saveError[row.book.id]" class="error-box small">{{ saveError[row.book.id] }}</div>
+              <div v-if="portalFeedback[row.book.id]" class="info-box small">{{ portalFeedback[row.book.id] }}</div>
+              <div v-if="portalError[row.book.id]" class="error-box small">{{ portalError[row.book.id] }}</div>
             </div>
-
-            <div v-if="downloadFeedback[book.id]" class="ok-box small">
-              {{ downloadFeedback[book.id] }}
-              <RouterLink to="/downloads" class="feedback-link">查看下载进度 →</RouterLink>
-            </div>
-            <div v-if="portalFeedback[book.id]" class="info-box small">{{ portalFeedback[book.id] }}</div>
-            <div v-if="portalError[book.id]" class="error-box small">{{ portalError[book.id] }}</div>
-          </div>
-        </article>
+          </article>
+        </template>
       </div>
 
       <div v-if="books.length > 0 || page > 1" class="pager">
         <button class="btn" :disabled="page <= 1" @click="goPage(page - 1)">上一页</button>
         <span class="muted">第 {{ page }} 页</span>
-        <button class="btn" :disabled="page >= 20 || books.length === 0" @click="goPage(page + 1)">下一页</button>
+        <button
+          class="btn"
+          :disabled="page >= 20 || loading || !hasMoreResults"
+          :title="hasMoreResults ? '查看下一页结果' : '已没有更多结果'"
+          @click="goPage(page + 1)"
+        >
+          下一页
+        </button>
       </div>
     </template>
 
     <div v-else class="card empty">
       <h3>开始搜索</h3>
-      <p>输入关键词后将并行检索所有已启用的图书类与论文类书源：带有下载选项的结果可直接下载，带官网阅读链接的结果可直接在应用内在线阅读。</p>
+      <p>输入关键词后将并行检索所有已启用的图书类与论文类书源：优先展示国家图书馆中华古籍智慧化服务平台、识典古籍等公共图书馆与公版/开放获取来源，带下载选项的结果可直接下载，带阅读地址的结果可在应用内直接在线阅读原文，也可点击「下载内容」把已读取的在线阅读内容保存到图书馆。</p>
       <p class="small" style="margin-top: 8px">
-        图书与论文会分开显示在不同标签页；下载文件大小上限约 512 MB；门户型书源需要本机任意 Chromium 内核浏览器（如 Edge、Chrome、360、QQ、搜狗、夸克等），首次检索会稍慢；未检测到浏览器时会自动跳过并提示。
+        图书与论文会分开显示在不同标签页；受版权保护的商业在线书城（如微信读书）默认启用，结果单独折叠在「其他在线渠道」。门户型书源需要本机任意 Chromium 内核浏览器（如 Edge、Chrome、360、QQ、搜狗、夸克等），首次检索会稍慢；未检测到浏览器时会自动跳过并提示。
       </p>
     </div>
   </div>
@@ -703,6 +921,37 @@ onBeforeUnmount(() => {
   flex-direction: column;
   gap: 12px;
   margin-top: 12px;
+}
+
+.other-channel-toggle {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 4px 10px;
+  width: 100%;
+  text-align: left;
+  padding: 10px 14px;
+  border: 1px dashed var(--line);
+  border-radius: 8px;
+  background: #fbfaf6;
+  color: var(--ink);
+  cursor: pointer;
+  font: inherit;
+}
+
+.other-channel-toggle:hover {
+  border-color: var(--accent);
+}
+
+.other-channel-title {
+  font-weight: 600;
+}
+
+.other-channel-action {
+  margin-left: auto;
+  color: var(--accent-dark);
+  font-weight: 600;
+  white-space: nowrap;
 }
 
 .book-card {

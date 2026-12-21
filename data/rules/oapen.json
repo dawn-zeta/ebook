@@ -3,14 +3,22 @@
   "name": "OAPEN 开放获取图书",
   "version": "0.1.0",
   "type": "rule",
-  "description": "OAPEN 开放获取学术图书（实验性规则书源，使用 DSpace 7 公开检索接口；当前网络环境可能无法直连）。",
+  "description": "OAPEN 开放获取学术图书（实验性规则书源，使用 DSpace 7 公开检索接口）。如直连不可达，可在「请求策略」中配置代理。",
   "homepage": "https://library.oapen.org/",
   "license": "external",
   "licenseNote": "开放获取图书，下载与许可条款请以 OAPEN 官网页面为准；本规则仅做检索跳转",
-  "domains": ["library.oapen.org"],
-  "rateLimit": { "rps": 0.5 },
-  "headers": { "Accept": "application/json" },
-  "auth": { "type": "none" },
+  "domains": [
+    "library.oapen.org"
+  ],
+  "rateLimit": {
+    "rps": 0.5
+  },
+  "headers": {
+    "Accept": "application/json"
+  },
+  "auth": {
+    "type": "none"
+  },
   "experimental": true,
   "timeoutMs": 15000,
   "search": {
@@ -31,5 +39,6 @@
   "templates": {
     "detail": "https://library.oapen.org/handle/{id}",
     "reader": "https://library.oapen.org/handle/{id}"
-  }
+  },
+  "defaultEnabled": true
 }

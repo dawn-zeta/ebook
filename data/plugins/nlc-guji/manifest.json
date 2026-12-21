@@ -1,0 +1,22 @@
+{
+  "id": "nlc-guji",
+  "name": "中华古籍智慧化服务平台（国家图书馆）",
+  "version": "1.0.0",
+  "type": "plugin",
+  "entry": "index.ts",
+  "description": "国家图书馆「中华古籍智慧化服务平台」(guji.nlc.cn) 公开接口，免登录检索 1.7 万余种古籍书目与 450 余万篇 OCR 全文，支持在应用内直接分章分页阅读原文；属公共图书馆公开平台。",
+  "homepage": "https://guji.nlc.cn/",
+  "license": "public-domain",
+  "licenseNote": "平台公开的中华古籍 OCR 全文，古籍原文属公有领域；数字影像与整理成果的使用请以国家图书馆平台说明为准。",
+  "domains": ["guji.nlc.cn"],
+  "category": "book",
+  "rateLimit": { "rps": 2 },
+  "headers": {
+    "Accept": "application/json, text/plain, */*",
+    "Referer": "https://guji.nlc.cn/"
+  },
+  "auth": { "type": "none" },
+  "experimental": false,
+  "searchPriority": 20,
+  "timeoutMs": 20000
+}

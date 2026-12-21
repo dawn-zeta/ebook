@@ -161,7 +161,7 @@ onMounted(() => void check(false));
       <ul>
         <li>检查更新由本地宿主请求 GitHub 公共接口 <span class="mono">/repos/{{ info?.repo || 'dawn-zeta/ebook' }}/releases/latest</span>，无需登录，也不会上传任何本地数据。</li>
         <li>结果在宿主机内存中缓存 5 分钟；点击「检查更新」会忽略缓存重新查询。</li>
-        <li>如访问 GitHub 较慢或失败，可在「请求策略」中配置代理后重试；点击下载会调用系统浏览器打开对应的安装包链接。</li>
+        <li>如访问 GitHub 较慢或失败，可在「请求策略」的默认策略中配置代理后重试；点击下载会调用系统浏览器打开对应的安装包链接。</li>
         <li v-if="isAndroid">新的 Android 安装包为 APK，安装升级后本地书源、阅读进度与下载的图书保持不变。</li>
         <li v-else>新版本安装包为 Windows x64 安装程序（NSIS），覆盖安装后本地书源、阅读进度与下载的图书保持不变。</li>
       </ul>

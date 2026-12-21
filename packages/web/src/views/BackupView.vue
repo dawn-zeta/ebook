@@ -89,7 +89,7 @@ async function doImport() {
       <div>
         <h1>备份与恢复</h1>
         <div class="sub">
-          导出/导入请求策略、书源启停状态与阅读进度，可选包含会话（Cookie/令牌）。导出默认不加密（明文 JSON），填写至少 6 位密码后使用 scrypt + AES-256-GCM 加密。备份不包含电子书文件本身。
+          导出/导入默认与书源请求策略、书源启停状态与阅读进度，可选包含会话（Cookie/令牌）。导出默认不加密（明文 JSON），填写至少 6 位密码后使用 scrypt + AES-256-GCM 加密。备份不包含电子书文件本身。
         </div>
       </div>
     </div>
@@ -152,7 +152,9 @@ async function doImport() {
 
         <div v-if="importResult" class="ok-box stack" style="gap: 6px">
           <div><strong>导入完成</strong>（备份导出于 {{ importResult.exportedAt }}）</div>
-          <div class="small">请求策略：{{ importResult.policy ? '已更新' : '无变化' }}</div>
+          <div class="small">
+            请求策略：默认{{ importResult.policy ? '已更新' : '无变化' }} · 书源{{ importResult.sourcePolicies ? '已更新' : '无变化' }}
+          </div>
           <div class="small">书源启停状态更新：{{ importResult.statesChanged }} 个</div>
           <div class="small">导入会话：{{ importResult.sessionsImported }} 个</div>
           <div class="small">合并阅读进度：{{ importResult.progressUpdated }} 条（跳过 {{ importResult.progressSkipped }} 条）</div>
@@ -163,7 +165,7 @@ async function doImport() {
     <section class="card notes">
       <h2>备份说明</h2>
       <ul>
-        <li>备份内容：请求策略、书源启用/停用状态、已下载图书的元数据与阅读进度、可选的本机会话（Cookie 与令牌）。</li>
+        <li>备份内容：默认请求策略与各书源独立请求策略、书源启用/停用状态、已下载图书的元数据与阅读进度、可选的本机会话（Cookie 与令牌）。旧备份缺少书源策略字段时仅恢复默认策略，不会清空当前书源策略。</li>
         <li>不包含：电子书文件本身。导入后仅对当前图书馆中已存在的图书合并阅读进度（较新的进度才会覆盖），不会自动下载电子书。</li>
         <li>导出格式：密码留空时生成明文 JSON（文件名以 <span class="mono">-plain.json</span> 结尾），不加密；填写至少 6 位密码时使用 scrypt（N=32768, r=8, p=1，随机 16 字节盐）派生 256 位密钥，AES-256-GCM（随机 12 字节 IV，带认证标签与附加认证数据）加密为 <span class="mono">.ebookbak</span>。</li>
         <li>导入时自动识别明文或加密格式；密码不会保存在任何地方，加密备份密码错误或文件被篡改时会统一提示解密失败。</li>

@@ -9,6 +9,8 @@
   "licenseNote": "文献传递服务受联盟规则与版权约束，本软件不抓取、不下载联盟内容",
   "domains": ["www.ucdrs.superlib.net", "ucdrs.superlib.net", "book.ucdrs.superlib.net"],
   "experimental": true,
+  "searchPriority": -50,
+  "defaultEnabled": true,
   "auth": {
     "type": "browser-session",
     "loginUrl": "http://www.ucdrs.superlib.net/",

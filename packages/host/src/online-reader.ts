@@ -1,11 +1,11 @@
 import * as cheerio from 'cheerio';
 import { LRUCache } from 'lru-cache';
 import type { AnyNode, Element } from 'domhandler';
-import type { DownloadOption, SourceManifest } from '../../sdk/src/index.ts';
+import type { DownloadOption, SourceManifest, SourceReadResult } from '../../sdk/src/index.ts';
 import type { BrowserManager } from './browser-manager.ts';
 import { SourceError, toSourceError } from './errors.ts';
 import { looksLikeVerificationText, type HttpClient, type SourceProfile } from './http-client.ts';
-import { loadPolicy } from './policy.ts';
+import { policyForSource } from './policy.ts';
 import { assertUrlAllowed, isHostInDomains, isReadHostAllowed } from './url-safety.ts';
 
 export interface OnlineReadResult {
@@ -18,7 +18,7 @@ export interface OnlineReadResult {
   siteName?: string;
   html: string;
   textLength: number;
-  mode: 'static' | 'rendered';
+  mode: 'static' | 'rendered' | 'api';
   prevUrl?: string;
   nextUrl?: string;
   prevLabel?: string;
@@ -171,9 +171,15 @@ const ROOT_SELECTORS = [
 ];
 
 const NEXT_TEXT_RE =
-  /^(下一页|下一章|下页|下一节|下一回|后一页|下一篇|次页|next(\s+(page|chapter|section|part))?|continue(\s+reading)?|›|»|>|>>)$/i;
+  /^(下一页|下一頁|下一章|下页|下頁|下一节|下一節|下一回|后一页|後一頁|后页|後頁|下一篇|次页|次頁|next(\s+(page|chapter|section|part))?|continue(\s+reading)?|›|»|>|>>)$/i;
 const PREV_TEXT_RE =
-  /^(上一页|上一章|上页|上一节|上一回|前一页|上一篇|prev(ious)?(\s+(page|chapter|section|part))?|‹|«|<|<<)$/i;
+  /^(上一页|上一頁|上一章|上页|上頁|上一节|上一節|上一回|前一页|前一頁|前页|前頁|上一篇|prev(ious)?(\s+(page|chapter|section|part))?|‹|«|<|<<)$/i;
+const NEXT_TOKEN_RE =
+  /(^|[\s_-])(next|next[-_]?(page|post|chapter|section|slide|btn|button|link|item|nav|article|entry)|(page|post|chapter|section|slide|article|entry|btn)[-_]?next)($|[\s_-])/i;
+const PREV_TOKEN_RE =
+  /(^|[\s_-])(prev|previous|prev[-_]?(page|post|chapter|section|slide|btn|button|link|item|nav|article|entry)|(page|post|chapter|section|slide|article|entry|btn)[-_]?(prev|previous))($|[\s_-])/i;
+const NAV_SCOPE_SELECTOR =
+  'main, article, [role="main"], #content, .content, .chapter, nav, [role="navigation"], .nav, .pagination, .pager, .page-nav, .post-nav, .chapter-nav, .book-nav, .entry-nav, [class*="pagination"], [class*="pager"]';
 
 const LOGIN_TEXT_RE =
   /请先登录|请登录后|登录后查看|登录后阅读|请重新登录|扫码登录|login required|sign in to (read|continue|view)|please log in/i;
@@ -299,6 +305,14 @@ function navLabel($: cheerio.CheerioAPI, el: Element): string {
     .slice(0, 60);
 }
 
+function normalizeNavText(text: string): string {
+  return collapse(text)
+    .replace(/^[\s"'“”‘’「」『』]+|[\s"'“”‘’「」『』]+$/g, '')
+    .replace(/[\s«»‹›<>←→↖↗↘↙:：\-–—|/·]+/g, ' ')
+    .replace(/\s*[([（【]\s*\d+\s*[\])）】]\s*$/g, '')
+    .trim();
+}
+
 function findNav(
   $: cheerio.CheerioAPI,
   rel: 'next' | 'prev',
@@ -316,24 +330,62 @@ function findNav(
     return { url, label };
   }
   const re = rel === 'next' ? NEXT_TEXT_RE : PREV_TEXT_RE;
+  const tokenRe = rel === 'next' ? NEXT_TOKEN_RE : PREV_TOKEN_RE;
   const anchors = $('a[href]').toArray() as Element[];
-  const matches = (el: Element): { url: string; label: string } | null => {
-    const text = collapse($(el).text());
-    if (!text || text.length > 24) return null;
-    const bare = text
-      .replace(/^[\s«‹<←→»›>]+|[\s«‹<←→»›>]+$/g, '')
-      .replace(/[\s:：]+$/g, '');
-    if (!re.test(bare)) return null;
+  const resolveUsable = (el: Element): string | null => {
     const url = resolveUrl(el.attribs?.href, base);
     if (!url || stripHash(url) === cur) return null;
-    return { url, label: navLabel($, el) };
+    return url;
   };
-  const scoped = anchors.filter((el) => $(el).closest('main, article, [role="main"], #content, .content, .chapter').length > 0);
-  for (const list of [scoped, anchors]) {
-    for (const el of list) {
-      const hit = matches(el);
-      if (hit) return hit;
+  const labelOf = (el: Element): string => {
+    const own = navLabel($, el);
+    if (own) return own;
+    return collapse(el.attribs?.title || el.attribs?.['aria-label'] || el.attribs?.['data-title'] || '').slice(0, 60);
+  };
+  const byText = (el: Element): { url: string; label: string } | null => {
+    const url = resolveUsable(el);
+    if (!url) return null;
+    const candidates: string[] = [
+      collapse($(el).text()),
+      el.attribs?.title || '',
+      el.attribs?.['aria-label'] || '',
+      el.attribs?.['data-title'] || '',
+      el.attribs?.['data-tip'] || '',
+      el.attribs?.['data-original-title'] || '',
+    ];
+    const imgAlt = collapse($(el).find('img[alt]').first().attr('alt') || '');
+    if (imgAlt) candidates.push(imgAlt);
+    for (const raw of candidates) {
+      if (!raw) continue;
+      const text = normalizeNavText(raw);
+      if (!text || text.length > 32) continue;
+      if (re.test(text)) return { url, label: labelOf(el) };
     }
+    return null;
+  };
+  const byToken = (el: Element): { url: string; label: string } | null => {
+    const url = resolveUsable(el);
+    if (!url) return null;
+    const tokens = `${el.attribs?.class || ''} ${el.attribs?.id || ''}`;
+    if (!tokens.trim() || !tokenRe.test(tokens)) return null;
+    return { url, label: labelOf(el) };
+  };
+  const scoped = anchors.filter((el) => $(el).closest(NAV_SCOPE_SELECTOR).length > 0);
+  for (const el of scoped) {
+    const hit = byText(el);
+    if (hit) return hit;
+  }
+  for (const el of anchors) {
+    const hit = byText(el);
+    if (hit) return hit;
+  }
+  for (const el of scoped) {
+    const hit = byToken(el);
+    if (hit) return hit;
+  }
+  for (const el of anchors) {
+    const hit = byToken(el);
+    if (hit) return hit;
   }
   return null;
 }
@@ -755,6 +807,185 @@ function toResult(
   return result;
 }
 
+function normalizeReadTarget(manifest: SourceManifest, rawUrl: string): { requested: string; href: string } {
+  const requested = String(rawUrl ?? '').trim();
+  if (!requested) throw new SourceError('NOT_CONFIGURED', '缺少在线阅读地址');
+  let targetUrl: URL;
+  try {
+    targetUrl = new URL(requested);
+  } catch {
+    throw new SourceError('URL_BLOCKED', `无效的阅读地址：${requested.slice(0, 120)}`);
+  }
+  if (targetUrl.protocol !== 'http:' && targetUrl.protocol !== 'https:') {
+    throw new SourceError('URL_BLOCKED', '阅读地址只允许 http/https 协议');
+  }
+  const domains = [...(manifest.domains ?? []), ...(manifest.readDomains ?? [])];
+  if (domains.length > 0 && !isReadHostAllowed(targetUrl.hostname, manifest)) {
+    throw new SourceError('URL_BLOCKED', '阅读地址不属于该书源声明的站点域名');
+  }
+  return { requested, href: targetUrl.href };
+}
+
+function allowedNavUrl(manifest: SourceManifest, base: string, raw: unknown): string | undefined {
+  if (typeof raw !== 'string' || !raw.trim()) return undefined;
+  const url = resolveUrl(raw, base);
+  if (!url) return undefined;
+  try {
+    const u = new URL(url);
+    if (!isReadHostAllowed(u.hostname, manifest)) return undefined;
+    return u.href;
+  } catch {
+    return undefined;
+  }
+}
+
+function sanitizeApiHtml(rawHtml: string, baseUrl: string): { html: string; textLength: number; truncated: boolean } {
+  const $ = cheerio.load(`<div id="__api_root__">${rawHtml || ''}</div>`);
+  const root = $('#__api_root__');
+  root.find('aside, nav, form, input, button, textarea, select, [hidden], [aria-hidden="true"]').remove();
+  const ctx: SerializeCtx = { out: [], size: 0, truncated: false };
+  const rootNode = root[0] as Element | undefined;
+  serializeChildren((rootNode?.children ?? []) as AnyNode[], baseUrl, ctx, false);
+  return { html: cleanupHtml(ctx.out.join('')), textLength: collapse(root.text()).length, truncated: ctx.truncated };
+}
+
+function buildApiResult(manifest: SourceManifest, href: string, raw: SourceReadResult): OnlineReadResult {
+  if (!raw || typeof raw !== 'object' || typeof raw.html !== 'string') {
+    throw new SourceError('PARSE', '插件阅读接口返回格式不正确');
+  }
+  const safeUrl = allowedNavUrl(manifest, href, raw.url) || href;
+  const sanitized = sanitizeApiHtml(raw.html, safeUrl);
+  if (sanitized.textLength < 10 && !/<(a|img)\b/.test(sanitized.html)) {
+    throw new SourceError('PARSE', '已获取官方接口响应，但未能提取到正文');
+  }
+  const result: OnlineReadResult = {
+    sourceId: manifest.id,
+    sourceName: manifest.name,
+    url: safeUrl,
+    requestedUrl: href,
+    title: collapse(String(raw.title || '')).slice(0, 200) || manifest.name,
+    html: sanitized.html,
+    textLength: sanitized.textLength,
+    mode: 'api',
+    siteName: manifest.name,
+    truncated: Boolean(raw.truncated) || sanitized.truncated,
+    fetchedAt: Date.now(),
+  };
+  const authors = collapse(String(raw.authors || '')).slice(0, 200);
+  if (authors) result.authors = authors;
+  const prevUrl = allowedNavUrl(manifest, safeUrl, raw.prevUrl);
+  if (prevUrl) {
+    result.prevUrl = prevUrl;
+    const label = collapse(String(raw.prevLabel || '')).slice(0, 80);
+    if (label) result.prevLabel = label;
+  }
+  const nextUrl = allowedNavUrl(manifest, safeUrl, raw.nextUrl);
+  if (nextUrl) {
+    result.nextUrl = nextUrl;
+    const label = collapse(String(raw.nextLabel || '')).slice(0, 80);
+    if (label) result.nextLabel = label;
+  }
+  if (Array.isArray(raw.downloads)) {
+    const downloads: DownloadOption[] = [];
+    const seen = new Set<string>();
+    for (const item of raw.downloads) {
+      if (!item || typeof item !== 'object') continue;
+      const format = String(item.format || '').trim().toLowerCase();
+      const url = String(item.url || '').trim();
+      if (!format || !/^https?:\/\//i.test(url) || seen.has(format)) continue;
+      seen.add(format);
+      const opt: DownloadOption = { format, url };
+      if (typeof item.label === 'string' && item.label.trim()) opt.label = item.label.trim();
+      downloads.push(opt);
+    }
+    if (downloads.length > 0) result.downloads = downloads;
+  }
+  return result;
+}
+
+function formatSavedStamp(ms: number): string {
+  const d = new Date(ms);
+  const pad = (n: number): string => String(n).padStart(2, '0');
+  return `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())} ${pad(d.getHours())}:${pad(d.getMinutes())}`;
+}
+
+export function buildReadableDocument(page: OnlineReadResult, opts: { savedAt?: number } = {}): string {
+  const title = escapeHtml(page.title || '在线阅读内容');
+  const authors = escapeHtml(page.authors || '');
+  const sourceName = escapeHtml(page.sourceName || '');
+  const pageUrl = escapeHtml(page.url || '');
+  const stamp = formatSavedStamp(opts.savedAt ?? Date.now());
+  const metaParts: string[] = [];
+  if (authors) metaParts.push(`作者：${authors}`);
+  if (sourceName) metaParts.push(`来源：${sourceName}`);
+  if (pageUrl) metaParts.push(`原网页：<a href="${pageUrl}">${pageUrl}</a>`);
+  metaParts.push(`保存时间：${stamp}`);
+  return `<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>${title}</title>
+<style>
+  * { box-sizing: border-box; }
+  body { margin: 0; padding: 34px 26px 48px; background: #fff; color: #1f2328; font-family: "Microsoft YaHei", "PingFang SC", "Noto Sans CJK SC", "Source Han Sans SC", Arial, sans-serif; font-size: 15px; line-height: 1.85; }
+  main { max-width: 840px; margin: 0 auto; }
+  header { border-bottom: 1px solid #d0d7de; padding-bottom: 14px; margin-bottom: 22px; }
+  h1 { margin: 0 0 8px; font-size: 24px; line-height: 1.45; }
+  .meta { margin: 4px 0 0; color: #57606a; font-size: 13px; word-break: break-word; }
+  .meta a { color: #0969da; }
+  .content h1 { font-size: 22px; margin: 18px 0 10px; }
+  .content h2 { font-size: 18px; margin: 24px 0 8px; padding-left: 10px; border-left: 4px solid #2f8f6f; }
+  .content h3, .content h4 { margin: 18px 0 8px; }
+  .content p { margin: 10px 0; }
+  .content img { max-width: 100%; height: auto; }
+  .content table { width: 100%; border-collapse: collapse; margin: 12px 0; }
+  .content td, .content th { border: 1px solid #d0d7de; padding: 6px 8px; vertical-align: top; }
+  .content pre { white-space: pre-wrap; word-break: break-word; background: #f6f8fa; padding: 10px 12px; border-radius: 6px; }
+  .content blockquote { margin: 12px 0; padding: 4px 14px; border-left: 3px solid #d0d7de; color: #57606a; }
+  .content a { color: #0969da; word-break: break-word; }
+  @media print {
+    body { padding: 0; font-size: 12pt; }
+    main { max-width: none; }
+    .meta a { color: inherit; text-decoration: none; }
+  }
+</style>
+</head>
+<body>
+<main>
+<header>
+<h1>${title}</h1>
+<p class="meta">${metaParts.join(' · ')}</p>
+</header>
+<div class="content">${page.html || ''}</div>
+</main>
+</body>
+</html>
+`;
+}
+
+export async function readOnlineViaApi(
+  manifest: SourceManifest,
+  rawUrl: string,
+  loader: (href: string, refresh: boolean) => Promise<SourceReadResult>,
+  opts: { refresh?: boolean } = {},
+): Promise<OnlineReadResult> {
+  const { href } = normalizeReadTarget(manifest, rawUrl);
+  const cacheKey = `${manifest.id}|${href}`;
+  if (!opts.refresh) {
+    const cached = renderedPageCache.get(cacheKey);
+    const cacheTtl = policyForSource(manifest.id).cacheTtlMs;
+    if (cached) {
+      if (cacheTtl > 0 && Date.now() - cached.fetchedAt <= cacheTtl) return cached;
+      renderedPageCache.delete(cacheKey);
+    }
+  }
+  const raw = await loader(href, Boolean(opts.refresh));
+  const result = buildApiResult(manifest, href, raw);
+  renderedPageCache.set(cacheKey, result);
+  return result;
+}
+
 async function renderPage(
   browser: BrowserManager,
   manifest: SourceManifest,
@@ -778,7 +1009,7 @@ async function renderPage(
         .evaluate(() => (document.body?.innerText || '').slice(0, 12000))
         .catch(() => '');
       return { html, finalUrl, title, textSample: textSample || '' };
-    });
+    }, manifest.proxy);
   } catch (err) {
     const se = toSourceError(err);
     if (se.code === 'TIMEOUT') throw new SourceError('TIMEOUT', '页面渲染超时（站点响应过慢）');
@@ -792,26 +1023,11 @@ export async function readOnlinePage(
   rawUrl: string,
   opts: { refresh?: boolean } = {},
 ): Promise<OnlineReadResult> {
-  const requested = String(rawUrl ?? '').trim();
-  if (!requested) throw new SourceError('NOT_CONFIGURED', '缺少在线阅读地址');
-  let targetUrl: URL;
-  try {
-    targetUrl = new URL(requested);
-  } catch {
-    throw new SourceError('URL_BLOCKED', `无效的阅读地址：${requested.slice(0, 120)}`);
-  }
-  if (targetUrl.protocol !== 'http:' && targetUrl.protocol !== 'https:') {
-    throw new SourceError('URL_BLOCKED', '阅读地址只允许 http/https 协议');
-  }
-  const domains = [...(manifest.domains ?? []), ...(manifest.readDomains ?? [])];
-  if (domains.length > 0 && !isReadHostAllowed(targetUrl.hostname, manifest)) {
-    throw new SourceError('URL_BLOCKED', '阅读地址不属于该书源声明的站点域名');
-  }
-  const href = targetUrl.href;
+  const { href } = normalizeReadTarget(manifest, rawUrl);
   const cacheKey = `${manifest.id}|${href}`;
   if (!opts.refresh) {
     const cached = renderedPageCache.get(cacheKey);
-    const cacheTtl = loadPolicy().cacheTtlMs;
+    const cacheTtl = policyForSource(manifest.id).cacheTtlMs;
     if (cached) {
       if (cacheTtl > 0 && Date.now() - cached.fetchedAt <= cacheTtl) return cached;
       renderedPageCache.delete(cacheKey);
@@ -864,7 +1080,7 @@ export async function readOnlinePage(
 
   if (shouldRender) {
     try {
-      await deps.http.waitForHostTurn(href, manifest.rateLimit?.rps);
+      await deps.http.waitForHostTurn(href, manifest.rateLimit?.rps, manifest.id);
       const rendered = await renderPage(deps.browser, manifest, href);
       if (looksLikeVerificationText(rendered.title, rendered.textSample)) {
         deps.http.noteExternalRisk(manifest.id, rendered.finalUrl || href, 'verify', '页面返回人机验证');

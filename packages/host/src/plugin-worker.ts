@@ -77,23 +77,70 @@ function readOut(): unknown {
   return JSON.parse(raw);
 }
 
+type PendingJobExec = (rt: number, maxJobs: number, ctxPtrOut: number, dummy: string) => number | Promise<number>;
+
+interface AsyncRuntimeInternals {
+  module: {
+    cwrap(name: string, returnType: string, argTypes: string[]): PendingJobExec;
+    HEAPU8: Uint8Array;
+  };
+  ffi: {
+    QTS_FreeValuePointerRuntime(rt: number, ptr: number): void;
+  };
+  rt: { value: number };
+  memory: {
+    newMutablePointerArray(length: number): { value: { ptr: number }; dispose(): void };
+  };
+  contextMap: Map<number, QuickJSAsyncContext>;
+  newContext(options: { contextPointer: number }): QuickJSAsyncContext;
+}
+
+let pendingJobExec: PendingJobExec | null = null;
+
+async function executePendingJobAsync(): Promise<number> {
+  if (!vm) throw new Error('QuickJS 尚未初始化');
+  const runtime = vm.runtime as unknown as AsyncRuntimeInternals;
+  if (!pendingJobExec) {
+    pendingJobExec = runtime.module.cwrap('QTS_ExecutePendingJob', 'number', ['number', 'number', 'number', 'string']);
+  }
+  const out = runtime.memory.newMutablePointerArray(1);
+  try {
+    const outPtr = out.value.ptr;
+    const valuePtr = await pendingJobExec(runtime.rt.value, -1, outPtr, '');
+    // 挂起期间 WASM 可能扩容，旧视图会失效，必须用新的视图读取。
+    const ctxPtr = new Int32Array(runtime.module.HEAPU8.buffer, outPtr, 1)[0];
+    if (!ctxPtr) {
+      runtime.ffi.QTS_FreeValuePointerRuntime(runtime.rt.value, valuePtr);
+      return 0;
+    }
+    const context = runtime.contextMap.get(ctxPtr) ?? runtime.newContext({ contextPointer: ctxPtr });
+    const memory = (context as unknown as { getMemory(rt: number): { heapValueHandle(ptr: number): ReturnType<QuickJSAsyncContext['getProp']> } }).getMemory(runtime.rt.value);
+    const resultValue = memory.heapValueHandle(valuePtr);
+    if (context.typeof(resultValue) === 'number') {
+      const executed = context.getNumber(resultValue);
+      resultValue.dispose();
+      return executed;
+    }
+    const text = vmErrorText(context, resultValue);
+    resultValue.dispose();
+    throw new Error(text);
+  } finally {
+    out.dispose();
+  }
+}
+
 async function drainOutput(deadline: number): Promise<unknown> {
   if (!vm) throw new Error('QuickJS 尚未初始化');
   while (Date.now() < deadline) {
-    let jobs: ReturnType<QuickJSAsyncContext['runtime']['executePendingJobs']> | undefined;
+    let executed = 0;
     try {
-      jobs = vm.runtime.executePendingJobs();
+      executed = await executePendingJobAsync();
     } catch (err) {
       throw new Error(`插件异步任务异常：${(err as Error).message || String(err)}`);
     }
-    if (jobs?.error) {
-      const text = vmErrorText(vm, jobs.error);
-      jobs.error.dispose();
-      throw new Error(text);
-    }
     const out = readOut();
     if (out !== null && out !== undefined) return out;
-    await new Promise((resolve) => setTimeout(resolve, 15));
+    if (executed === 0) await new Promise((resolve) => setTimeout(resolve, 10));
   }
   throw new Error('插件执行超时未返回结果');
 }
@@ -116,7 +163,7 @@ async function runAndWait(code: string, filename: string, timeoutMs: number): Pr
   }
 }
 
-async function initPlugin(params: InitParams): Promise<void> {
+async function initPlugin(params: InitParams): Promise<{ readOnline: boolean; resolveDownload: boolean }> {
   manifest = params.manifest;
   const entry = path.resolve(params.pluginDir, params.manifest.entry || 'index.ts');
   if (!fs.existsSync(entry)) throw new Error(`插件入口不存在：${entry}`);
@@ -221,20 +268,26 @@ globalThis.__ebook_out = undefined;
     const src = await globalThis.__ebook_factory(globalThis.__ebook_ctx);
     if (!src || typeof src.search !== 'function') throw new Error('createSource 必须返回包含 search() 的对象');
     globalThis.__ebook_source = src;
-    globalThis.__ebook_out = JSON.stringify({ ok: true, value: true });
+    globalThis.__ebook_out = JSON.stringify({
+      ok: true,
+      value: { readOnline: typeof src.readOnline === 'function', resolveDownload: typeof src.resolveDownload === 'function' },
+    });
   } catch (e) {
     globalThis.__ebook_out = JSON.stringify({ ok: false, error: { code: (e && e.code) || undefined, message: String((e && e.message) || e) } });
   }
 })();
 `;
-  const out = (await runAndWait(boot, 'plugin-boot.js', 8000)) as { ok?: boolean; error?: { message?: string } } | null;
+  const out = (await runAndWait(boot, 'plugin-boot.js', 8000)) as
+    | { ok?: boolean; value?: { readOnline?: boolean; resolveDownload?: boolean }; error?: { message?: string } }
+    | null;
   if (!out || !out.ok) {
     throw new Error(out?.error?.message || '插件 createSource 初始化失败');
   }
   sourceReady = true;
+  return { readOnline: out.value?.readOnline === true, resolveDownload: out.value?.resolveDownload === true };
 }
 
-async function callSource(method: string, params: Record<string, unknown>): Promise<unknown> {
+async function callSource(method: string, params: Record<string, unknown>, timeoutMs = 20000): Promise<unknown> {
   if (!vm || !sourceReady) throw new Error('插件尚未初始化');
   const argsJson = JSON.stringify(params ?? {}).replace(/\u2028|\u2029/g, '');
   const code = `
@@ -246,6 +299,9 @@ globalThis.__ebook_out = undefined;
     let __r;
     if (${JSON.stringify(method)} === 'search') {
       __r = await __src.search(__args);
+    } else if (${JSON.stringify(method)} === 'readOnline') {
+      if (typeof __src.readOnline !== 'function') throw new Error('插件未实现 readOnline');
+      __r = await __src.readOnline({ url: String(__args.url || ''), refresh: __args.refresh === true });
     } else if (${JSON.stringify(method)} === 'resolveDownload') {
       if (typeof __src.resolveDownload !== 'function') throw new Error('插件未实现 resolveDownload');
       __r = await __src.resolveDownload(__args.bookId, __args.format);
@@ -260,7 +316,7 @@ globalThis.__ebook_out = undefined;
   }
 })();
 `;
-  const out = (await runAndWait(code, `plugin-${method}.js`, 20000)) as
+  const out = (await runAndWait(code, `plugin-${method}.js`, timeoutMs)) as
     | { ok?: boolean; value?: unknown; error?: { code?: string; message?: string } }
     | null;
   if (!out) {
@@ -288,12 +344,13 @@ process.on('message', (raw: unknown) => {
     const id = msg.id as number;
     const method = msg.method as string;
     const params = (msg.params ?? {}) as Record<string, unknown>;
+    const rawTimeout = Number(msg.timeoutMs);
+    const timeoutMs = Number.isFinite(rawTimeout) && rawTimeout > 0 ? Math.min(120000, Math.max(1000, rawTimeout)) : undefined;
     const handle = async () => {
       if (method === 'init') {
-        await initPlugin(params as unknown as InitParams);
-        return { ok: true };
+        return await initPlugin(params as unknown as InitParams);
       }
-      return await callSource(method, params);
+      return await callSource(method, params, timeoutMs);
     };
     handle()
       .then((value) => send({ type: 'result', id, ok: true, value }))

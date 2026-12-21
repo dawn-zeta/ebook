@@ -4,7 +4,7 @@ import { LRUCache } from 'lru-cache';
 import { Agent, ProxyAgent, fetch as undiciFetch, type Dispatcher, type Response as UndiciResponse } from 'undici';
 import { SocksClient } from 'socks';
 import type { AuthConfig } from '../../sdk/src/index.ts';
-import { loadPolicy, type Policy } from './policy.ts';
+import { getSourcePolicyOverride, loadPolicy, policyForSource, type Policy } from './policy.ts';
 import { SessionStore } from './session-store.ts';
 import { assertUrlAllowed } from './url-safety.ts';
 import { SourceError, toSourceError } from './errors.ts';
@@ -110,8 +110,11 @@ function sleep(ms: number): Promise<void> {
   return new Promise((resolve) => setTimeout(resolve, ms));
 }
 
-function defaultRps(): number {
-  return loadPolicy().defaultRps || 1;
+function effectiveRps(sourceId: string, manifestRps?: number): number {
+  const override = getSourcePolicyOverride(sourceId);
+  if (override && typeof override.defaultRps === 'number' && override.defaultRps > 0) return override.defaultRps;
+  if (typeof manifestRps === 'number' && manifestRps > 0) return manifestRps;
+  return policyForSource(sourceId).defaultRps || 1;
 }
 
 function headerRecord(res: UndiciResponse): Record<string, string> {
@@ -286,7 +289,7 @@ export class HttpClient {
     }
   }
 
-  async waitForHostTurn(rawUrl: string, rps?: number): Promise<void> {
+  async waitForHostTurn(rawUrl: string, rps?: number, sourceId?: string): Promise<void> {
     let host = '';
     try {
       host = new URL(rawUrl).hostname;
@@ -294,11 +297,25 @@ export class HttpClient {
       return;
     }
     if (!host) return;
-    await this.withHostSlot(host, rps ?? defaultRps(), async () => {});
+    const effective = sourceId ? effectiveRps(sourceId, rps) : (rps ?? (loadPolicy().defaultRps || 1));
+    await this.withHostSlot(host, effective, async () => {});
+  }
+
+  clearCache(sourceId?: string): void {
+    if (!sourceId) {
+      this.cache.clear();
+      return;
+    }
+    const prefix = `${sourceId}|`;
+    for (const key of [...this.cache.keys()]) {
+      if (key.startsWith(prefix)) this.cache.delete(key);
+    }
   }
 
   private dispatcherFor(profile: SourceProfile, policy: Policy): Dispatcher | undefined {
-    const proxy = profile.proxy === 'direct' ? '' : policy.proxy;
+    const override = getSourcePolicyOverride(profile.id);
+    const explicitProxy = Boolean(override && Object.prototype.hasOwnProperty.call(override, 'proxy'));
+    const proxy = profile.proxy === 'direct' && !explicitProxy ? '' : policy.proxy;
     if (!proxy) return undefined;
     const cached = this.dispatchers.get(proxy);
     if (cached) return cached;
@@ -382,9 +399,22 @@ export class HttpClient {
       'user-agent': policy.userAgent,
       accept: '*/*',
       'accept-language': 'zh-CN,zh;q=0.9,en;q=0.8',
-      ...(profile.headers ?? {}),
-      ...(extra ?? {}),
     };
+    const setHeader = (headers: Record<string, string>, name: string, value: string): void => {
+      const lower = name.toLowerCase();
+      for (const key of Object.keys(headers)) {
+        if (key.toLowerCase() === lower) delete headers[key];
+      }
+      headers[name] = value;
+    };
+    if (profile.headers) {
+      for (const [key, value] of Object.entries(profile.headers)) setHeader(base, key, value);
+    }
+    if (extra) {
+      for (const [key, value] of Object.entries(extra)) setHeader(base, key, value);
+    }
+    const override = getSourcePolicyOverride(profile.id);
+    if (override?.userAgent) setHeader(base, 'user-agent', override.userAgent);
     const isInitialOrigin = url.origin === initialUrl.origin;
     if (!allowCredentials || !isInitialOrigin) {
       const filtered: Record<string, string> = {};
@@ -415,7 +445,7 @@ export class HttpClient {
   }
 
   async request(profile: SourceProfile, rawUrl: string, opts: RequestOptions = {}): Promise<HttpResult> {
-    const policy = loadPolicy();
+    const policy = policyForSource(profile.id);
     const method = (opts.method || 'GET').toUpperCase();
     const cacheEnabled = method === 'GET' && opts.cache !== false;
     const cacheKey = `${profile.id}|${method}|${rawUrl}|${opts.body ?? ''}`;
@@ -455,7 +485,8 @@ export class HttpClient {
     policy: Policy,
   ): Promise<HttpResult> {
     const initialUrl = await assertUrlAllowed(rawUrl);
-    const timeoutMs = opts.timeoutMs ?? policy.requestTimeoutMs;
+    const overrideTimeout = getSourcePolicyOverride(profile.id)?.requestTimeoutMs;
+    const timeoutMs = typeof overrideTimeout === 'number' ? overrideTimeout : (opts.timeoutMs ?? policy.requestTimeoutMs);
     const maxBytes = opts.maxBytes ?? 6 * 1024 * 1024;
     let lastError: SourceError | null = null;
     for (let attempt = 0; attempt <= policy.maxRetries; attempt++) {
@@ -498,7 +529,7 @@ export class HttpClient {
     let body = opts.body;
     let credentialsAllowed = true;
     const maxRedirects = 5;
-    const rps = profile.rps ?? defaultRps();
+    const rps = effectiveRps(profile.id, profile.rps);
 
     for (let hop = 0; hop <= maxRedirects; hop++) {
       let redirectTo: URL | null = null;
@@ -628,7 +659,7 @@ export class HttpClient {
   }
 
   async download(profile: SourceProfile, rawUrl: string, destPath: string, opts: DownloadOptions = {}): Promise<DownloadResult> {
-    const policy = loadPolicy();
+    const policy = policyForSource(profile.id);
     const cooldown = this.getCooldown(profile.id);
     if (cooldown.active) {
       throw new SourceError('VERIFY_REQUIRED', cooldown.reason || '该源处于冷却中', {
@@ -636,7 +667,7 @@ export class HttpClient {
       });
     }
     const initialUrl = await assertUrlAllowed(rawUrl);
-    const rps = profile.rps ?? defaultRps();
+    const rps = effectiveRps(profile.id, profile.rps);
     const timeoutMs = opts.timeoutMs ?? policy.requestTimeoutMs;
     const maxBytes = opts.maxBytes ?? 512 * 1024 * 1024;
     let currentUrl = initialUrl;

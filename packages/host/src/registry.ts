@@ -13,7 +13,15 @@ import {
 } from './custom-sources.ts';
 import { SourceError, toSourceError } from './errors.ts';
 import type { HttpClient } from './http-client.ts';
-import { ONLINE_READ_TIMEOUT_MS, readOnlinePage, type OnlineReadResult } from './online-reader.ts';
+import { ONLINE_READ_TIMEOUT_MS, readOnlinePage, readOnlineViaApi, type OnlineReadResult } from './online-reader.ts';
+import {
+  clearSourcePolicy,
+  getSourcePolicyOverride,
+  migrateSourcePolicy,
+  policyForSource,
+  sourceOperationTimeoutMs,
+  type Policy,
+} from './policy.ts';
 import { PluginRuntime } from './plugin-runner.ts';
 import { validatePluginBundle } from './plugin-spec.ts';
 import { loadPortalSpecs, PortalRuntime, type PortalSpec } from './portal-source.ts';
@@ -24,6 +32,22 @@ import type { SourceRuntime } from './source-types.ts';
 const LICENSES: LicenseCode[] = ['public-domain', 'open-access', 'metadata-only', 'external', 'copyrighted'];
 const SESSION_CACHE_TTL_MS = 10 * 60 * 1000;
 const MAX_BOOK_CACHE = 800;
+const STATE_VERSION = 2;
+const LEGACY_DEFAULT_DISABLED_IDS = new Set([
+  'openalex',
+  'gutendex',
+  'standard-ebooks',
+  'wikisource',
+  'internet-archive',
+  'open-library',
+  'oapen',
+  'weread',
+  'ncpssd',
+  'nlc',
+  'shlib',
+  'ucdrs',
+  'zjlib',
+]);
 
 export interface SourceSessionStatus {
   hasCookies: boolean;
@@ -32,6 +56,16 @@ export interface SourceSessionStatus {
   loggedIn: boolean;
   message?: string;
   checkedAt?: number;
+}
+
+export interface SourcePolicyInfo {
+  override: Partial<Policy>;
+  effective: Policy;
+  manifest: {
+    rps?: number;
+    timeoutMs?: number;
+    proxy?: 'default' | 'direct';
+  };
 }
 
 export interface SourceStatus {
@@ -48,6 +82,7 @@ export interface SourceStatus {
   category: 'book' | 'paper';
   experimental: boolean;
   enabled: boolean;
+  searchPriority: number;
   custom: boolean;
   storage?: string;
   requiresBrowser: boolean;
@@ -62,6 +97,7 @@ export interface SourceStatus {
   logs: string[];
   errors: string[];
   config?: Record<string, { label: string; default?: string }>;
+  policy: SourcePolicyInfo;
 }
 
 export interface SourceSearchStatus {
@@ -74,6 +110,8 @@ export interface SourceSearchStatus {
   elapsedMs: number;
   message?: string;
   experimental?: boolean;
+  priority: number;
+  hasMore?: boolean;
 }
 
 export interface AggregateSearchResult {
@@ -89,6 +127,7 @@ export interface SearchSourceTarget {
   type: SourceType;
   category: 'book' | 'paper';
   experimental?: boolean;
+  priority: number;
 }
 
 export interface SourceSearchOutcome {
@@ -131,6 +170,80 @@ export interface SourceValidationResult {
 export interface SourcePayload {
   definition?: unknown;
   plugin?: { manifest?: unknown; code?: unknown };
+}
+
+export interface SourceExportItem {
+  id: string;
+  type: SourceType;
+  enabled: boolean;
+  name?: string;
+  version?: string;
+  definition?: Record<string, unknown>;
+  manifest?: Record<string, unknown>;
+  code?: string;
+  entry?: string;
+}
+
+export interface SourceExportPackage {
+  app: 'ebook-sources';
+  version: 1;
+  exportedAt: string;
+  sources: SourceExportItem[];
+  skipped: Array<{ id: string; message: string }>;
+}
+
+export interface SourceImportResult {
+  total: number;
+  imported: number;
+  updated: number;
+  skipped: number;
+  skippedIds: string[];
+  failed: Array<{ id: string; message: string }>;
+}
+
+interface NormalizedImportedSource {
+  declaredId?: string;
+  enabled?: boolean;
+  payload: SourcePayload;
+}
+
+function isPlainRecord(value: unknown): value is Record<string, unknown> {
+  return Boolean(value) && typeof value === 'object' && !Array.isArray(value);
+}
+
+function normalizeImportedSource(raw: unknown): { item?: NormalizedImportedSource; error?: string } {
+  if (!isPlainRecord(raw)) return { error: '书源条目必须是 JSON 对象' };
+  const declaredId = typeof raw.id === 'string' && raw.id.trim() ? raw.id.trim() : undefined;
+  const enabled = typeof raw.enabled === 'boolean' ? raw.enabled : undefined;
+  if (raw.definition !== undefined) {
+    return { item: { declaredId, enabled, payload: { definition: raw.definition } } };
+  }
+  if (raw.plugin !== undefined) {
+    if (!isPlainRecord(raw.plugin)) return { error: 'plugin 字段必须是对象' };
+    return { item: { declaredId, enabled, payload: { plugin: { manifest: raw.plugin.manifest, code: raw.plugin.code } } } };
+  }
+  if (raw.type === 'plugin' && raw.manifest !== undefined && typeof raw.code === 'string') {
+    return { item: { declaredId, enabled, payload: { plugin: { manifest: raw.manifest, code: raw.code } } } };
+  }
+  if (raw.manifest !== undefined && typeof raw.code === 'string' && raw.type === undefined) {
+    return { item: { declaredId, enabled, payload: { plugin: { manifest: raw.manifest, code: raw.code } } } };
+  }
+  if (raw.type === 'rule' || raw.type === 'portal') {
+    return { item: { declaredId, enabled, payload: { definition: raw } } };
+  }
+  return { error: '无法识别的书源格式：支持书源包、书源数组、单书源 JSON 或插件 bundle（manifest + code）' };
+}
+
+function extractImportedSources(payload: unknown): { items: unknown[]; error?: string } {
+  if (Array.isArray(payload)) return { items: payload };
+  if (!isPlainRecord(payload)) return { items: [], error: '书源文件必须是 JSON 对象或数组' };
+  if (Array.isArray(payload.sources)) {
+    if (typeof payload.app === 'string' && payload.app !== 'ebook-sources') {
+      return { items: [], error: `不支持的书源包类型：${payload.app}` };
+    }
+    return { items: payload.sources };
+  }
+  return { items: [payload] };
 }
 
 interface BuiltSource {
@@ -217,29 +330,48 @@ export class SourceRegistry {
     this.sessions = deps.sessions;
     this.http = deps.http;
     this.browser = deps.browser;
-    this.loadState();
+    const stateVersion = this.loadState();
+    const migrateLegacyDefaults = stateVersion < STATE_VERSION;
     this.entries = this.discover().map((b) => ({
       id: b.id,
       kind: b.kind,
       file: b.file,
       runtime: b.runtime,
       errors: b.errors,
-      enabled: this.state[b.id]?.enabled !== false,
+      enabled:
+        migrateLegacyDefaults && !b.custom && LEGACY_DEFAULT_DISABLED_IDS.has(b.id)
+          ? true
+          : (this.state[b.id]?.enabled ?? (b.runtime?.manifest.defaultEnabled !== false)),
       logs: [],
       custom: b.custom,
     }));
     this.checkDuplicateIds();
+    if (migrateLegacyDefaults) this.saveState();
   }
 
-  private loadState(): void {
+  private priorityOf(manifest: SourceManifest | undefined): number {
+    const value = manifest?.searchPriority;
+    return typeof value === 'number' && Number.isFinite(value) ? value : 0;
+  }
+
+  private orderedEntries(): SourceEntry[] {
+    return this.entries
+      .map((entry, index) => ({ entry, index, priority: this.priorityOf(entry.runtime?.manifest) }))
+      .sort((a, b) => b.priority - a.priority || a.index - b.index)
+      .map((item) => item.entry);
+  }
+
+  private loadState(): number {
     try {
       if (fs.existsSync(STATE_PATH)) {
-        const raw = JSON.parse(fs.readFileSync(STATE_PATH, 'utf8')) as { sources?: SourceState };
+        const raw = JSON.parse(fs.readFileSync(STATE_PATH, 'utf8')) as { version?: number; sources?: SourceState };
         this.state = raw.sources && typeof raw.sources === 'object' ? raw.sources : {};
+        return typeof raw.version === 'number' ? raw.version : 0;
       }
     } catch {
       this.state = {};
     }
+    return 0;
   }
 
   private saveState(): void {
@@ -247,7 +379,7 @@ export class SourceRegistry {
     for (const e of this.entries) sources[e.id] = { enabled: e.enabled };
     this.state = sources;
     fs.mkdirSync(path.dirname(STATE_PATH), { recursive: true });
-    fs.writeFileSync(STATE_PATH, JSON.stringify({ sources }, null, 2));
+    fs.writeFileSync(STATE_PATH, JSON.stringify({ version: STATE_VERSION, sources }, null, 2));
   }
 
   private relToData(file: string): string {
@@ -509,6 +641,11 @@ export class SourceRegistry {
       const quick = entry.sessionCache
         ? { at: entry.sessionCache.at, result: entry.sessionCache.result }
         : { at: undefined, result: this.quickSession(entry.id, auth) };
+      const override = getSourcePolicyOverride(entry.id) ?? {};
+      const manifestPolicy: SourcePolicyInfo['manifest'] = {};
+      if (typeof manifest?.rateLimit?.rps === 'number' && manifest.rateLimit.rps > 0) manifestPolicy.rps = manifest.rateLimit.rps;
+      if (typeof manifest?.timeoutMs === 'number' && manifest.timeoutMs > 0) manifestPolicy.timeoutMs = manifest.timeoutMs;
+      if (manifest?.proxy) manifestPolicy.proxy = manifest.proxy;
       const status: SourceStatus = {
         id: entry.id,
         name: manifest?.name ?? entry.id,
@@ -523,6 +660,7 @@ export class SourceRegistry {
         category: manifest?.category === 'paper' ? 'paper' : 'book',
         experimental: Boolean(manifest?.experimental),
         enabled: entry.enabled,
+        searchPriority: this.priorityOf(manifest),
         custom: entry.custom,
         storage: this.relToData(entry.file),
         requiresBrowser: entry.kind === 'portal',
@@ -544,6 +682,11 @@ export class SourceRegistry {
         logs: this.runtimeLogs(entry),
         errors: entry.errors,
         config: manifest?.config,
+        policy: {
+          override,
+          effective: policyForSource(entry.id),
+          manifest: manifestPolicy,
+        },
       };
       return status;
     });
@@ -616,18 +759,19 @@ export class SourceRegistry {
   }
 
   searchTargets(): SearchSourceTarget[] {
-    return this.entries.map((entry) => ({
+    return this.orderedEntries().map((entry) => ({
       sourceId: entry.id,
       name: entry.runtime?.manifest.name ?? entry.id,
       type: entry.kind,
       category: entry.runtime?.manifest.category === 'paper' ? 'paper' : 'book',
       experimental: Boolean(entry.runtime?.manifest.experimental),
+      priority: this.priorityOf(entry.runtime?.manifest),
     }));
   }
 
   searchEach(keyword: string, page = 1): Array<Promise<SourceSearchOutcome>> {
     const kw = keyword.trim();
-    return this.entries.map((entry) => this.searchEntry(entry, kw, page));
+    return this.orderedEntries().map((entry) => this.searchEntry(entry, kw, page));
   }
 
   async search(keyword: string, page = 1): Promise<AggregateSearchResult> {
@@ -653,6 +797,7 @@ export class SourceRegistry {
       type,
       category: manifest?.category === 'paper' ? ('paper' as const) : ('book' as const),
       experimental: Boolean(manifest?.experimental),
+      priority: this.priorityOf(manifest),
     };
     const fail = (status: SourceSearchStatus['status'], message: string, count = 0): SourceSearchOutcome => ({
       status: { ...base, status, count, elapsedMs: Date.now() - started, message },
@@ -669,7 +814,8 @@ export class SourceRegistry {
       if (!avail.available) return fail('skipped', `浏览器不可用：${avail.message}`);
     }
     const runtimeManifest = entry.runtime.manifest;
-    const timeoutMs = runtimeManifest.timeoutMs ?? (entry.kind === 'portal' ? PORTAL_TIMEOUT_MS : SOURCE_TIMEOUT_MS);
+    const baseTimeoutMs = runtimeManifest.timeoutMs ?? (entry.kind === 'portal' ? PORTAL_TIMEOUT_MS : SOURCE_TIMEOUT_MS);
+    const timeoutMs = sourceOperationTimeoutMs(entry.id, baseTimeoutMs);
     try {
       const res: SearchPage = await withTimeout(entry.runtime.search({ keyword: kw, page }), timeoutMs, name);
       const books = Array.isArray(res.books) ? res.books.filter((b) => b && b.id && b.title) : [];
@@ -682,6 +828,7 @@ export class SourceRegistry {
           count: books.length,
           elapsedMs: Date.now() - started,
           message: books.length > 0 ? undefined : '没有匹配结果',
+          hasMore: books.length > 0 ? Boolean(res.hasMore) : false,
         },
         books,
       };
@@ -724,6 +871,95 @@ export class SourceRegistry {
     }
     this.saveState();
     return changed;
+  }
+
+  private buildExportItem(entry: SourceEntry): SourceExportItem {
+    const def = this.getSourceDefinition(entry.id);
+    const manifest = entry.runtime?.manifest;
+    const item: SourceExportItem = { id: entry.id, type: def.type, enabled: entry.enabled };
+    if (manifest?.name) item.name = manifest.name;
+    if (manifest?.version) item.version = manifest.version;
+    if (def.type === 'plugin') {
+      item.manifest = def.manifest;
+      item.code = def.code;
+      if (def.entry) item.entry = def.entry;
+    } else {
+      item.definition = def.definition;
+    }
+    return item;
+  }
+
+  exportSource(sourceId: string): SourceExportPackage {
+    const entry = this.entries.find((e) => e.id === sourceId);
+    if (!entry) throw new SourceError('NOT_FOUND', `未找到书源：${sourceId}`);
+    return {
+      app: 'ebook-sources',
+      version: 1,
+      exportedAt: new Date().toISOString(),
+      sources: [this.buildExportItem(entry)],
+      skipped: [],
+    };
+  }
+
+  exportSources(): SourceExportPackage {
+    const sources: SourceExportItem[] = [];
+    const skipped: Array<{ id: string; message: string }> = [];
+    for (const entry of this.entries) {
+      try {
+        sources.push(this.buildExportItem(entry));
+      } catch (err) {
+        skipped.push({ id: entry.id, message: toSourceError(err).message });
+      }
+    }
+    return { app: 'ebook-sources', version: 1, exportedAt: new Date().toISOString(), sources, skipped };
+  }
+
+  async importSources(payload: unknown, options: { overwrite?: boolean } = {}): Promise<SourceImportResult> {
+    const extracted = extractImportedSources(payload);
+    if (extracted.error) throw new SourceError('NOT_CONFIGURED', extracted.error);
+    if (extracted.items.length === 0) throw new SourceError('NOT_CONFIGURED', '书源文件中没有可导入的书源');
+    if (extracted.items.length > 500) throw new SourceError('NOT_CONFIGURED', '单次最多导入 500 个书源');
+    const overwrite = Boolean(options.overwrite);
+    const result: SourceImportResult = { total: extracted.items.length, imported: 0, updated: 0, skipped: 0, skippedIds: [], failed: [] };
+    for (let i = 0; i < extracted.items.length; i++) {
+      const normalized = normalizeImportedSource(extracted.items[i]);
+      const fallbackId = normalized.item?.declaredId || `第 ${i + 1} 条`;
+      if (!normalized.item) {
+        result.failed.push({ id: fallbackId, message: normalized.error || '书源条目无效' });
+        continue;
+      }
+      const { payload: sourcePayload, enabled } = normalized.item;
+      let validation: SourceValidationResult;
+      try {
+        validation = await this.validateSourcePayload(sourcePayload);
+      } catch (err) {
+        result.failed.push({ id: fallbackId, message: toSourceError(err).message });
+        continue;
+      }
+      if (!validation.valid || !validation.summary) {
+        result.failed.push({ id: fallbackId, message: validation.errors.join('；') || '书源定义无效' });
+        continue;
+      }
+      const summary = validation.summary;
+      const existing = this.entries.find((e) => e.id === summary.id);
+      if (existing && !overwrite) {
+        result.skipped++;
+        result.skippedIds.push(summary.id);
+        continue;
+      }
+      try {
+        if (existing && existing.kind !== summary.type) {
+          await this.removeSource(existing.id);
+        }
+        await this.saveSource(existing ? existing.id : null, sourcePayload);
+        if (typeof enabled === 'boolean') this.setEnabled(summary.id, enabled);
+        if (existing) result.updated++;
+        else result.imported++;
+      } catch (err) {
+        result.failed.push({ id: summary.id, message: toSourceError(err).message });
+      }
+    }
+    return result;
   }
 
   invalidateAllSessions(): void {
@@ -890,6 +1126,7 @@ export class SourceRegistry {
       if (targetResolved !== oldFile || oldId !== newId || oldKind !== kind) {
         await this.cleanupSourceResidue(oldId);
       }
+      if (oldId !== newId) migrateSourcePolicy(oldId, newId);
       this.clearBookCacheFor(newId);
       old.id = newId;
       old.kind = kind;
@@ -909,7 +1146,7 @@ export class SourceRegistry {
       file: targetFile,
       runtime,
       errors: [],
-      enabled: this.state[newId]?.enabled !== false,
+      enabled: this.state[newId]?.enabled ?? (runtime.manifest.defaultEnabled !== false),
       logs: [],
       custom: true,
     });
@@ -961,7 +1198,7 @@ export class SourceRegistry {
     const entryFile = path.join(targetDir, entry);
     fs.mkdirSync(targetDir, { recursive: true });
     fs.writeFileSync(path.join(targetDir, 'manifest.json'), `${JSON.stringify(manifest, null, 2)}\n`, 'utf8');
-    fs.writeFileSync(entryFile, `${code}\n`, 'utf8');
+    fs.writeFileSync(entryFile, `${code.replace(/(?:\r?\n)+$/, '')}\n`, 'utf8');
     if (old) {
       if (oldEntryName) {
         const oldEntryFile = path.join(oldDir, oldEntryName);
@@ -980,6 +1217,7 @@ export class SourceRegistry {
       const oldId = old.id;
       old.runtime?.dispose?.();
       if (oldId !== newId) await this.cleanupSourceResidue(oldId);
+      if (oldId !== newId) migrateSourcePolicy(oldId, newId);
       this.clearBookCacheFor(newId);
       old.id = newId;
       old.kind = 'plugin';
@@ -998,7 +1236,7 @@ export class SourceRegistry {
       file: targetDir,
       runtime,
       errors: [],
-      enabled: this.state[newId]?.enabled !== false,
+      enabled: this.state[newId]?.enabled ?? (runtime.manifest.defaultEnabled !== false),
       logs: [],
       custom: false,
     });
@@ -1028,7 +1266,7 @@ export class SourceRegistry {
       if (!manifest || code === undefined || !entry) throw new SourceError('NOT_CONFIGURED', errors.join('；') || '插件书源定义无效');
       const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'ebook-plugin-test-'));
       const runtime = new PluginRuntime(manifest, tmpDir, this.http);
-      const timeoutMs = Math.min((manifest.timeoutMs ?? 15000) + 10000, 60000);
+      const timeoutMs = sourceOperationTimeoutMs(manifest.id, manifest.timeoutMs ?? 15000);
       const started = Date.now();
       try {
         fs.writeFileSync(path.join(tmpDir, 'manifest.json'), `${JSON.stringify(manifest, null, 2)}\n`, 'utf8');
@@ -1056,7 +1294,7 @@ export class SourceRegistry {
     const { spec, kind, errors } = validateCustomSource(payload.definition);
     if (!spec || !kind) throw new SourceError('NOT_CONFIGURED', errors.join('；') || '书源定义无效');
     const runtime = this.buildCustomRuntime(spec, kind);
-    const timeoutMs = spec.timeoutMs ?? (kind === 'portal' ? PORTAL_TIMEOUT_MS : SOURCE_TIMEOUT_MS);
+    const timeoutMs = sourceOperationTimeoutMs(spec.id, spec.timeoutMs ?? (kind === 'portal' ? PORTAL_TIMEOUT_MS : SOURCE_TIMEOUT_MS));
     const started = Date.now();
     try {
       const res = await withTimeout(runtime.search({ keyword: kw, page: 1 }), timeoutMs, spec.name);
@@ -1095,6 +1333,8 @@ export class SourceRegistry {
     }
     this.entries = this.entries.filter((e) => e !== entry);
     await this.cleanupSourceResidue(sourceId);
+    clearSourcePolicy(sourceId);
+    this.http.clearCache(sourceId);
     this.saveState();
     return { deleted: true, id: sourceId };
   }
@@ -1114,7 +1354,7 @@ export class SourceRegistry {
       file: b.file,
       runtime: b.runtime,
       errors: b.errors,
-      enabled: enabledById.get(b.id) ?? (this.state[b.id]?.enabled !== false),
+      enabled: enabledById.get(b.id) ?? (this.state[b.id]?.enabled ?? (b.runtime?.manifest.defaultEnabled !== false)),
       logs: [],
       custom: b.custom,
     }));
@@ -1253,14 +1493,56 @@ export class SourceRegistry {
     return res;
   }
 
+  async supportsResolveDownload(sourceId: string): Promise<boolean> {
+    const entry = this.getEntry(sourceId);
+    const rt = this.requireRuntime(entry);
+    if (!rt.resolveDownload) return false;
+    if (rt.supportsResolveDownload) {
+      try {
+        return await rt.supportsResolveDownload();
+      } catch {
+        return false;
+      }
+    }
+    return true;
+  }
+
   async readOnline(sourceId: string, url: string, refresh = false): Promise<OnlineReadResult> {
     const entry = this.getEntry(sourceId);
     const rt = this.requireRuntime(entry);
-    const res = await withTimeout(
-      readOnlinePage({ http: this.http, browser: this.browser }, rt.manifest, url, { refresh }),
-      ONLINE_READ_TIMEOUT_MS,
-      rt.manifest.name,
-    );
+    let res: OnlineReadResult;
+    let useCustom = Boolean(rt.readOnline);
+    if (useCustom && rt.supportsReadOnline) {
+      try {
+        useCustom = await rt.supportsReadOnline();
+      } catch (err) {
+        this.recordLog(sourceId, `插件阅读能力探测失败，改用通用网页阅读：${toSourceError(err).message}`);
+        useCustom = false;
+      }
+    }
+    const readByPage = (): Promise<OnlineReadResult> =>
+      withTimeout(
+        readOnlinePage({ http: this.http, browser: this.browser }, rt.manifest, url, { refresh }),
+        ONLINE_READ_TIMEOUT_MS,
+        rt.manifest.name,
+      );
+    if (useCustom && rt.readOnline) {
+      const baseTimeoutMs = Math.max(rt.manifest.timeoutMs ?? 0, ONLINE_READ_TIMEOUT_MS);
+      const timeoutMs = sourceOperationTimeoutMs(sourceId, baseTimeoutMs);
+      const readOnline = rt.readOnline.bind(rt);
+      try {
+        res = await withTimeout(
+          readOnlineViaApi(rt.manifest, url, (href, force) => readOnline({ url: href, refresh: force }), { refresh }),
+          timeoutMs + 5000,
+          rt.manifest.name,
+        );
+      } catch (err) {
+        if (toSourceError(err).code !== 'UNSUPPORTED') throw err;
+        res = await readByPage();
+      }
+    } else {
+      res = await readByPage();
+    }
     this.recordLog(sourceId, `应用内在线阅读：${res.url}`);
     return res;
   }

@@ -39,7 +39,7 @@ export interface OnlineReadPage {
   siteName?: string;
   html: string;
   textLength: number;
-  mode: 'static' | 'rendered';
+  mode: 'static' | 'rendered' | 'api';
   prevUrl?: string;
   nextUrl?: string;
   prevLabel?: string;
@@ -74,6 +74,14 @@ export interface AuthConfig {
   verifyNotContains?: string;
 }
 
+export type PolicyOverride = Partial<Policy>;
+
+export interface SourcePolicyInfo {
+  override: PolicyOverride;
+  effective: Policy;
+  manifest: { rps?: number; timeoutMs?: number; proxy?: 'default' | 'direct' };
+}
+
 export interface SourceStatus {
   id: string;
   name: string;
@@ -88,6 +96,7 @@ export interface SourceStatus {
   category: 'book' | 'paper';
   experimental: boolean;
   enabled: boolean;
+  searchPriority?: number;
   custom: boolean;
   storage?: string;
   requiresBrowser: boolean;
@@ -101,6 +110,7 @@ export interface SourceStatus {
   cooldown: { active: boolean; until?: number; reason?: string };
   logs: string[];
   errors: string[];
+  policy?: SourcePolicyInfo;
 }
 
 export interface CustomSourceValidateResult {
@@ -122,6 +132,35 @@ export interface SourceDefinition {
   manifest?: Record<string, unknown>;
   code?: string;
   entry?: string;
+}
+
+export interface SourceExportItem {
+  id: string;
+  type: 'plugin' | 'rule' | 'portal';
+  enabled: boolean;
+  name?: string;
+  version?: string;
+  definition?: Record<string, unknown>;
+  manifest?: Record<string, unknown>;
+  code?: string;
+  entry?: string;
+}
+
+export interface SourceExportPackage {
+  app: 'ebook-sources';
+  version: 1;
+  exportedAt: string;
+  sources: SourceExportItem[];
+  skipped: Array<{ id: string; message: string }>;
+}
+
+export interface SourceImportResult {
+  total: number;
+  imported: number;
+  updated: number;
+  skipped: number;
+  skippedIds: string[];
+  failed: Array<{ id: string; message: string }>;
 }
 
 export interface CustomSourceTestResult {
@@ -170,6 +209,8 @@ export interface SourceSearchStatus {
   elapsedMs: number;
   message?: string;
   experimental?: boolean;
+  priority?: number;
+  hasMore?: boolean;
 }
 
 export interface AggregateSearchResult {
@@ -244,6 +285,7 @@ export interface BackupExportResult {
 
 export interface BackupImportResult {
   policy: boolean;
+  sourcePolicies?: boolean;
   statesChanged: number;
   sessionsImported: number;
   progressUpdated: number;

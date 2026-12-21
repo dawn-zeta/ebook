@@ -53,6 +53,8 @@ export interface RuleSpec {
   auth?: AuthConfig;
   experimental?: boolean;
   timeoutMs?: number;
+  searchPriority?: number;
+  defaultEnabled?: boolean;
   search: RuleSearchSpec;
   fields: Record<string, string | string[]>;
   templates?: RuleTemplates;
@@ -267,6 +269,8 @@ export class RuleRuntime implements SourceRuntime {
       auth: spec.auth,
       experimental: spec.experimental,
       timeoutMs: spec.timeoutMs,
+      searchPriority: spec.searchPriority,
+      defaultEnabled: spec.defaultEnabled,
     };
   }
 

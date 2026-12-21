@@ -4,12 +4,19 @@
   "version": "1.0.0",
   "type": "plugin",
   "entry": "index.ts",
-  "description": "Standard Ebooks 精校公版电子书，解析官网检索页并提供 EPUB / AZW3 等官方下载链接，支持在应用内在线阅读。",
+  "description": "Standard Ebooks 精校公版电子书，解析官网检索页并提供 EPUB / AZW3 等官方下载链接，支持在应用内在线阅读。如直连不可达，可在「请求策略」中配置代理。",
   "homepage": "https://standardebooks.org/",
   "license": "public-domain",
   "licenseNote": "Standard Ebooks 发行的公版（美国公版范围）精校电子书，采用 CC0 或公版发布。",
-  "domains": ["standardebooks.org"],
-  "rateLimit": { "rps": 0.5 },
-  "auth": { "type": "none" },
-  "timeoutMs": 20000
+  "domains": [
+    "standardebooks.org"
+  ],
+  "rateLimit": {
+    "rps": 0.5
+  },
+  "auth": {
+    "type": "none"
+  },
+  "timeoutMs": 20000,
+  "defaultEnabled": true
 }

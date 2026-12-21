@@ -1,0 +1,28 @@
+{
+  "id": "shidianguji",
+  "name": "识典古籍",
+  "version": "1.0.0",
+  "type": "portal",
+  "description": "识典古籍（北京大学与字节跳动共建）公开古籍检索平台：免登录检索精校古籍书目，并提供官网入口。官网阅读页当前要求登录并限制自动化会话，应用内不抓取正文，请在浏览器中打开官网登录后阅读。",
+  "homepage": "https://www.shidianguji.com/",
+  "license": "public-domain",
+  "licenseNote": "平台公开的古籍整理文本，古籍原文属公有领域；整理内容与图片的使用请以平台说明为准。",
+  "domains": ["www.shidianguji.com", "shidianguji.com"],
+  "category": "book",
+  "experimental": false,
+  "searchPriority": 15,
+  "timeoutMs": 30000,
+  "auth": { "type": "none" },
+  "search": {
+    "url": "https://www.shidianguji.com/search/{{keyword}}?page_from=home_page",
+    "waitMs": 3000,
+    "pageSize": 20,
+    "resultSelector": "a.recommend-item",
+    "itemSelector": "a.recommend-item",
+    "titleSelector": ".recommend-item__name",
+    "authorSelector": ".recommend-item__info",
+    "coverSelector": "img.recommend-item__cover, .recommend-item__cover img, img",
+    "bookIdPattern": "/book/([^/?#]+)",
+    "searchOnly": true
+  }
+}

@@ -9,6 +9,8 @@
   "licenseNote": "馆藏数字资源受图书馆许可协议约束，需本人读者证登录并按官方规则使用",
   "domains": ["www.library.sh.cn", "library.sh.cn"],
   "experimental": true,
+  "searchPriority": -50,
+  "defaultEnabled": true,
   "auth": {
     "type": "browser-session",
     "loginUrl": "https://www.library.sh.cn/",

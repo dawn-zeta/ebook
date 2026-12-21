@@ -3,14 +3,23 @@
   "name": "书格（开放古籍图书馆）",
   "version": "1.0.0",
   "type": "rule",
-  "description": "书格（shuge.org）免费开放的在线古籍图书馆，收录经史子集、书画、舆图等公共领域数字资源，提供检索与官网阅读入口。",
+  "description": "书格（shuge.org）免费开放的在线古籍图书馆，收录经史子集、书画、舆图等公共领域数字资源，提供书目检索、应用内阅读导言正文与官网页面入口。",
   "homepage": "https://www.shuge.org/",
   "license": "external",
   "licenseNote": "书格免费开放的公共领域古籍数字资源，各书版权协议与下载方式以官网页面为准；本规则仅提供检索与官网阅读入口。",
-  "domains": ["www.shuge.org", "shuge.org"],
-  "rateLimit": { "rps": 0.5 },
-  "headers": { "Accept": "text/html,application/xhtml+xml" },
-  "auth": { "type": "none" },
+  "domains": [
+    "www.shuge.org",
+    "shuge.org"
+  ],
+  "rateLimit": {
+    "rps": 0.5
+  },
+  "headers": {
+    "Accept": "text/html,application/xhtml+xml"
+  },
+  "auth": {
+    "type": "none"
+  },
   "timeoutMs": 15000,
   "search": {
     "url": "https://www.shuge.org/?s={{keyword}}&paged={{page}}",
@@ -28,5 +37,6 @@
   "templates": {
     "detail": "{id}",
     "reader": "{id}"
-  }
+  },
+  "searchPriority": 8
 }

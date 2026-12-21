@@ -1,13 +1,19 @@
 <script setup lang="ts">
-import { onBeforeUnmount, onMounted, ref } from 'vue';
+import { computed, onBeforeUnmount, onMounted, ref } from 'vue';
 import { RouterLink } from 'vue-router';
 import { api, errorMessage, formatBytes, formatTime, LICENSE_LABEL, type DownloadRecord } from '../api';
 
 const downloads = ref<DownloadRecord[]>([]);
 const loading = ref(true);
 const error = ref('');
+const notice = ref('');
 const retrying = ref('');
+const clearing = ref(false);
 let timer: number | undefined;
+
+const finishedCount = computed(
+  () => downloads.value.filter((d) => d.status === 'done' || d.status === 'error').length,
+);
 
 const STATUS_TEXT: Record<DownloadRecord['status'], string> = {
   queued: '排队中',
@@ -49,6 +55,24 @@ async function retry(d: DownloadRecord) {
   }
 }
 
+async function clearHistory() {
+  if (!window.confirm('确定清除下载记忆吗？只清除已完成或失败的下载任务记录，图书馆中的文件与阅读进度不会受影响，进行中或排队中的任务会保留。')) return;
+  clearing.value = true;
+  error.value = '';
+  notice.value = '';
+  try {
+    const data = await api<{ cleared: number; active: number }>('/api/downloads', { method: 'DELETE' });
+    await load(true);
+    const parts = [`已清除 ${data.cleared} 条下载记忆`];
+    if (data.active > 0) parts.push(`保留 ${data.active} 个进行中的任务`);
+    notice.value = `${parts.join('，')}；图书馆文件未受影响。`;
+  } catch (err) {
+    error.value = errorMessage(err);
+  } finally {
+    clearing.value = false;
+  }
+}
+
 function percent(d: DownloadRecord): number {
   if (d.totalBytes && d.totalBytes > 0) return Math.max(0, Math.min(100, Math.round((d.bytes / d.totalBytes) * 100)));
   if (d.status === 'done') return 100;
@@ -79,12 +103,23 @@ onBeforeUnmount(() => {
     <div class="page-head">
       <div>
         <h1>下载任务</h1>
-        <div class="sub">带有下载选项的图书均可下载，完成后文件自动进入图书馆。任务每 1.5 秒自动刷新。</div>
+        <div class="sub">带有下载选项或可在线阅读的图书均可下载，完成后文件自动进入图书馆。任务每 1.5 秒自动刷新；清除下载记忆只移除已完成/失败的任务记录，不会删除图书馆文件。</div>
       </div>
-      <button class="btn" @click="load()">刷新</button>
+      <div class="row">
+        <button
+          class="btn btn-sm"
+          :disabled="clearing || finishedCount === 0"
+          :title="finishedCount === 0 ? '没有可清除的已结束下载记录' : '清除已完成或失败的下载记录，不影响图书馆文件与进行中的任务'"
+          @click="clearHistory"
+        >
+          {{ clearing ? '清除中…' : '清除下载记忆' }}
+        </button>
+        <button class="btn" @click="load()">刷新</button>
+      </div>
     </div>
 
     <div v-if="error" class="error-box" style="margin-bottom: 12px">{{ error }}</div>
+    <div v-if="notice" class="ok-box" style="margin-bottom: 12px">{{ notice }}</div>
 
     <div v-if="loading && downloads.length === 0" class="card loading-card">
       <span class="spin"></span> 正在加载…

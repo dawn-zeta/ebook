@@ -75,6 +75,7 @@ function canReadInApp(item: LibraryRecord): boolean {
   if (f.includes('epub') || f.includes('kepub') || ext === 'epub') return true;
   if (f.includes('pdf') || ext === 'pdf') return true;
   if (f === 'txt' || f === 'text' || f === 'text/plain' || ext === 'txt') return true;
+  if (f === 'html' || f === 'htm' || ext === 'html' || ext === 'htm') return true;
   return false;
 }
 
@@ -86,7 +87,7 @@ onMounted(load);
     <div class="page-head">
       <div>
         <h1>我的图书馆</h1>
-        <div class="sub">已下载到本地的电子书位于 <span class="mono" style="overflow-wrap: anywhere">{{ downloadDir }}</span>，支持 EPUB / PDF / TXT 在线阅读并自动记录进度；其他格式可保存后使用外部阅读器打开。</div>
+        <div class="sub">已下载到本地的电子书位于 <span class="mono" style="overflow-wrap: anywhere">{{ downloadDir }}</span>，支持 EPUB / PDF / TXT / HTML 在线阅读并自动记录进度；其他格式可保存后使用外部阅读器打开。</div>
       </div>
       <div class="row">
         <span v-if="items.length" class="muted small">共 {{ items.length }} 本</span>

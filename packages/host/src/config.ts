@@ -39,6 +39,7 @@ export const BACKUP_DIR = path.join(DATA_DIR, 'backups');
 export const DB_PATH = path.join(DATA_DIR, 'ebook.sqlite');
 export const STATE_PATH = path.join(DATA_DIR, 'sources-state.json');
 export const POLICY_PATH = path.join(DATA_DIR, 'policy.json');
+export const SOURCE_POLICY_PATH = path.join(DATA_DIR, 'source-policies.json');
 export const BROWSER_CONFIG_PATH = path.join(DATA_DIR, 'browser.json');
 export const WEB_DIST = process.env.EBOOK_WEB_DIST
   ? path.resolve(process.env.EBOOK_WEB_DIST)

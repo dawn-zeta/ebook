@@ -52,10 +52,21 @@ class BackupManager(
         var sessionsImported = 0
         var progressUpdated = 0
         var progressSkipped = 0
+        var policyChanged = false
+        var sourcePoliciesChanged = false
 
-        root.get("policy")?.takeIf { it.isJsonObject }?.asJsonObject?.let {
-            policyStore.update(it)
+        root.get("policy")?.takeIf { it.isJsonObject }?.asJsonObject?.let { patch ->
+            val before = policyStore.current.toJson()
+            val next = policyStore.update(patch)
+            policyChanged = next.toJson() != before
         }
+        root.get("sourcePolicies")?.let { el ->
+            if (el.isJsonObject) {
+                val (_, changed) = policyStore.replaceSourcePolicies(el)
+                sourcePoliciesChanged = changed
+            }
+        }
+        if (policyChanged || sourcePoliciesChanged) registry.clearHttpCache()
         root.get("sources")?.takeIf { it.isJsonObject }?.asJsonObject?.let { sourcesObj ->
             val before = registry.backupState()
             registry.applyBackupState(sourcesObj)
@@ -85,7 +96,8 @@ class BackupManager(
             }
         }
         return JsonObject().apply {
-            addProperty("policy", root.has("policy"))
+            addProperty("policy", policyChanged)
+            addProperty("sourcePolicies", sourcePoliciesChanged)
             addProperty("statesChanged", statesChanged)
             addProperty("sessionsImported", sessionsImported)
             addProperty("progressUpdated", progressUpdated)
@@ -109,6 +121,7 @@ class BackupManager(
             addProperty("version", 1)
             addProperty("exportedAt", java.time.Instant.now().toString())
             add("policy", policyStore.current.toJson())
+            add("sourcePolicies", policyStore.sourcePoliciesSnapshot())
             add("sources", registry.backupState())
             addProperty("includesSessions", includeSessions)
             if (includeSessions) {

@@ -26,6 +26,8 @@ const pageNum = ref(1);
 const pdfLoading = ref(false);
 const txtContent = ref('');
 const restoringTxt = ref(false);
+const txtCanPrev = ref(false);
+const txtCanNext = ref(false);
 
 type SaveState = 'idle' | 'saving' | 'saved' | 'error';
 const saveState = ref<SaveState>('idle');
@@ -61,6 +63,7 @@ function normalizeFormat(format: string, filePath: string): string {
   if (f.includes('epub') || ext === 'epub') return 'epub';
   if (f.includes('pdf') || ext === 'pdf') return 'pdf';
   if (f === 'txt' || f === 'text' || f === 'text/plain' || ext === 'txt') return 'txt';
+  if (f === 'html' || f === 'htm' || ext === 'html' || ext === 'htm') return 'html';
   return f || ext || 'unknown';
 }
 
@@ -117,6 +120,14 @@ function onKeydown(e: KeyboardEvent) {
       e.preventDefault();
       goPdfPage(pageNum.value + 1);
     }
+  } else if (fmt.value === 'txt') {
+    if (e.key === 'ArrowLeft' || e.key === 'PageUp') {
+      e.preventDefault();
+      txtPrevPage();
+    } else if (e.key === 'ArrowRight' || e.key === 'PageDown') {
+      e.preventDefault();
+      txtNextPage();
+    }
   }
 }
 
@@ -132,6 +143,8 @@ function onResize() {
       }
     } else if (fmt.value === 'pdf' && pdfDoc && pageNum.value > 0) {
       void renderPdfPage(pageNum.value);
+    } else if (fmt.value === 'txt') {
+      updateTxtNav();
     }
   }, 180);
 }
@@ -275,7 +288,41 @@ async function initPdf(found: LibraryRecord) {
   await renderPdfPage(start);
 }
 
+function updateTxtNav() {
+  const el = txtEl.value;
+  if (!el || fmt.value !== 'txt') {
+    txtCanPrev.value = false;
+    txtCanNext.value = false;
+    return;
+  }
+  const max = Math.max(0, el.scrollHeight - el.clientHeight);
+  txtCanPrev.value = el.scrollTop > 2;
+  txtCanNext.value = max > 2 && el.scrollTop < max - 2;
+}
+
+function txtPageBy(direction: -1 | 1) {
+  const el = txtEl.value;
+  if (!el || fmt.value !== 'txt') return;
+  const max = Math.max(0, el.scrollHeight - el.clientHeight);
+  const step = Math.max(120, el.clientHeight - 48);
+  const target = Math.max(0, Math.min(max, el.scrollTop + direction * step));
+  if (target === el.scrollTop) {
+    updateTxtNav();
+    return;
+  }
+  el.scrollTo({ top: target, behavior: 'smooth' });
+}
+
+function txtPrevPage() {
+  txtPageBy(-1);
+}
+
+function txtNextPage() {
+  txtPageBy(1);
+}
+
 function onTxtScroll() {
+  updateTxtNav();
   if (restoringTxt.value || fmt.value !== 'txt') return;
   const el = txtEl.value;
   if (!el) return;
@@ -306,8 +353,10 @@ async function initTxt(found: LibraryRecord) {
     el.scrollTop = ratio * Math.max(0, el.scrollHeight - el.clientHeight);
     percent.value = Math.round(ratio * 100);
   }
+  updateTxtNav();
   window.setTimeout(() => {
     restoringTxt.value = false;
+    updateTxtNav();
   }, 120);
 }
 
@@ -393,6 +442,8 @@ async function setup(idStr: string) {
   pageNum.value = 1;
   pdfLoading.value = false;
   txtContent.value = '';
+  txtCanPrev.value = false;
+  txtCanNext.value = false;
   saveState.value = 'idle';
 
   if (!idStr) {
@@ -481,6 +532,10 @@ onBeforeUnmount(() => {
           <button class="btn btn-sm" @click="epubPrev">上一页</button>
           <button class="btn btn-sm" @click="epubNext">下一页</button>
         </template>
+        <template v-else-if="fmt === 'txt'">
+          <button class="btn btn-sm" :disabled="!txtCanPrev" @click="txtPrevPage">上一页</button>
+          <button class="btn btn-sm" :disabled="!txtCanNext" @click="txtNextPage">下一页</button>
+        </template>
         <span v-if="fmt" class="badge badge-info">{{ fmt.toUpperCase() }}</span>
         <span v-if="percent !== null" class="small muted">已读 {{ percent }}%</span>
         <span v-if="fmt === 'epub' || fmt === 'pdf' || fmt === 'txt'" class="small" :class="saveState === 'error' ? 'save-err' : 'muted'">{{ saveText }}</span>
@@ -505,10 +560,14 @@ onBeforeUnmount(() => {
         <pre class="txt-content">{{ txtContent || '（空文件）' }}</pre>
       </div>
 
+      <div v-else-if="fmt === 'html'" class="reader-surface html-surface">
+        <iframe :src="fileUrl(item.id)" class="html-frame" title="HTML 阅读"></iframe>
+      </div>
+
       <div v-else class="card empty">
         <h3>暂不支持在线阅读此格式（{{ fmt || item.format }}）</h3>
         <p>请返回图书馆，使用「保存文件」下载到本机后用对应阅读器打开。</p>
-        <p class="small" style="margin-top: 6px">当前内置阅读器支持：EPUB / PDF / TXT。</p>
+        <p class="small" style="margin-top: 6px">当前内置阅读器支持：EPUB / PDF / TXT / HTML。</p>
       </div>
     </template>
   </div>
@@ -646,10 +705,27 @@ onBeforeUnmount(() => {
   color: var(--ink);
 }
 
+.html-surface {
+  height: calc(100vh - 150px);
+  min-height: 420px;
+  overflow: hidden;
+  padding: 0;
+}
+
+.html-frame {
+  display: block;
+  width: 100%;
+  height: 100%;
+  border: 0;
+  background: #fff;
+  border-radius: var(--radius);
+}
+
 @media (max-width: 640px) {
   .epub-surface,
   .pdf-surface,
-  .txt-surface {
+  .txt-surface,
+  .html-surface {
     height: calc(100vh - 200px);
   }
 }

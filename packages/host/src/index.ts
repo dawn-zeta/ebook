@@ -11,7 +11,15 @@ import { BrowserManager } from './browser-manager.ts';
 import { SourceRegistry } from './registry.ts';
 import { validateCustomSource } from './custom-sources.ts';
 import { Downloader, resolveDownloadFilePath } from './downloader.ts';
-import { loadPolicy, savePolicy, type Policy } from './policy.ts';
+import {
+  loadPolicy,
+  loadSourcePolicies,
+  replaceSourcePolicies,
+  sanitizePolicyPatch,
+  savePolicy,
+  saveSourcePolicy,
+  type Policy,
+} from './policy.ts';
 import { exportBackup, parseBackup } from './backup.ts';
 import { checkForUpdate } from './update.ts';
 import { openExternalUrl } from './open-external.ts';
@@ -89,41 +97,6 @@ function sanitizeProgress(raw: Partial<ReaderProgress>): ReaderProgress {
   return out;
 }
 
-function sanitizePolicyPatch(input: Partial<Policy>): Partial<Policy> {
-  const patch: Partial<Policy> = {};
-  if (typeof input.userAgent === 'string' && input.userAgent.trim()) patch.userAgent = input.userAgent.trim().slice(0, 200);
-  if (typeof input.defaultRps === 'number' && Number.isFinite(input.defaultRps) && input.defaultRps > 0 && input.defaultRps <= 20) {
-    patch.defaultRps = input.defaultRps;
-  }
-  if (
-    typeof input.requestTimeoutMs === 'number' &&
-    Number.isFinite(input.requestTimeoutMs) &&
-    input.requestTimeoutMs >= 2000 &&
-    input.requestTimeoutMs <= 120000
-  ) {
-    patch.requestTimeoutMs = Math.floor(input.requestTimeoutMs);
-  }
-  if (
-    typeof input.cacheTtlMs === 'number' &&
-    Number.isFinite(input.cacheTtlMs) &&
-    input.cacheTtlMs >= 0 &&
-    input.cacheTtlMs <= 24 * 60 * 60 * 1000
-  ) {
-    patch.cacheTtlMs = Math.floor(input.cacheTtlMs);
-  }
-  if (typeof input.maxRetries === 'number' && Number.isInteger(input.maxRetries) && input.maxRetries >= 0 && input.maxRetries <= 5) {
-    patch.maxRetries = input.maxRetries;
-  }
-  if (typeof input.proxy === 'string') {
-    const p = input.proxy.trim();
-    if (p && !/^(https?|socks5h?):\/\/[^\s]+$/i.test(p)) {
-      throw new SourceError('NOT_CONFIGURED', '代理格式应类似 http://127.0.0.1:7890 或 socks5://127.0.0.1:1080');
-    }
-    patch.proxy = p;
-  }
-  return patch;
-}
-
 async function main(): Promise<void> {
   fs.mkdirSync(DATA_DIR, { recursive: true });
   fs.mkdirSync(DOWNLOAD_DIR, { recursive: true });
@@ -134,7 +107,7 @@ async function main(): Promise<void> {
   const http = new HttpClient(sessions);
   const browser = new BrowserManager();
   const registry = new SourceRegistry({ sessions, http, browser });
-  const downloader = new Downloader({ db, http, registry });
+  const downloader = new Downloader({ db, http, registry, browser });
 
   const app = Fastify({ logger: false, bodyLimit: 5 * 1024 * 1024 });
   const webBuilt = fs.existsSync(path.join(WEB_DIST, 'index.html'));
@@ -213,6 +186,19 @@ async function main(): Promise<void> {
     const body = bodyAs<{ originalId?: string | null; definition?: unknown; plugin?: { manifest?: unknown; code?: unknown } }>(request);
     const originalId = typeof body.originalId === 'string' && body.originalId.trim() ? body.originalId.trim() : null;
     return { source: await registry.saveSource(originalId, { definition: body.definition, plugin: body.plugin }) };
+  });
+
+  app.get('/api/sources/export', async () => registry.exportSources());
+
+  app.get('/api/sources/:id/export', async (request) => {
+    const { id } = request.params as { id: string };
+    return registry.exportSource(id);
+  });
+
+  app.post('/api/sources/import', async (request) => {
+    const body = bodyAs<{ payload?: unknown; overwrite?: boolean }>(request);
+    if (body.payload === undefined || body.payload === null) throw new SourceError('NOT_CONFIGURED', '缺少书源文件内容');
+    return registry.importSources(body.payload, { overwrite: Boolean(body.overwrite) });
   });
 
   app.post('/api/sources/restore-builtin', async () => registry.restoreBuiltinSources());
@@ -341,6 +327,18 @@ async function main(): Promise<void> {
     return { page };
   });
 
+  app.post('/api/sources/:id/online-read/download', async (request, reply) => {
+    const { id } = request.params as { id: string };
+    const body = bodyAs<{ url?: string; refresh?: boolean; bookId?: string; title?: string; authors?: string[] }>(request);
+    const page = await registry.readOnline(id, String(body.url ?? ''), Boolean(body.refresh));
+    const result = await downloader.saveReadableContent(id, page, {
+      bookId: typeof body.bookId === 'string' ? body.bookId : undefined,
+      title: typeof body.title === 'string' ? body.title : undefined,
+      authors: Array.isArray(body.authors) ? body.authors.map(String) : undefined,
+    });
+    return reply.code(201).send(result);
+  });
+
   app.get('/api/browser/status', async () => ({ browser: browser.availability() }));
 
   app.put('/api/browser/config', async (request) => {
@@ -403,6 +401,7 @@ async function main(): Promise<void> {
                 type: target.type,
                 category: target.category,
                 experimental: target.experimental,
+                priority: target.priority,
                 status: 'error',
                 count: 0,
                 elapsedMs: 0,
@@ -420,6 +419,8 @@ async function main(): Promise<void> {
   });
 
   app.get('/api/downloads', async () => ({ downloads: db.listDownloads(100) }));
+
+  app.delete('/api/downloads', async () => db.clearDownloadHistory());
 
   app.post('/api/downloads', async (request, reply) => {
     const body = bodyAs<{
@@ -443,7 +444,7 @@ async function main(): Promise<void> {
         const hasOption = cached.downloads.some((d) => d.format.toLowerCase() === fmt);
         let canResolve = false;
         try {
-          canResolve = Boolean(registry.getRuntime(cached.sourceId).resolveDownload);
+          canResolve = await registry.supportsResolveDownload(cached.sourceId);
         } catch {
           canResolve = false;
         }
@@ -541,7 +542,27 @@ async function main(): Promise<void> {
 
   app.put('/api/policy', async (request) => {
     const body = bodyAs<Policy>(request);
-    return { policy: savePolicy(sanitizePolicyPatch(body)) };
+    const policy = savePolicy(sanitizePolicyPatch(body));
+    http.clearCache();
+    return { policy };
+  });
+
+  app.put('/api/sources/:id/policy', async (request) => {
+    const { id } = request.params as { id: string };
+    registry.statusOf(id);
+    const rawBody = request.body;
+    const hasPolicyField =
+      Boolean(rawBody) &&
+      typeof rawBody === 'object' &&
+      !Array.isArray(rawBody) &&
+      Object.prototype.hasOwnProperty.call(rawBody, 'policy');
+    if (!hasPolicyField) {
+      throw new SourceError('NOT_CONFIGURED', '缺少 policy 字段（传 null 可恢复使用默认策略）');
+    }
+    const body = rawBody as { policy?: unknown };
+    saveSourcePolicy(id, body.policy ?? null);
+    http.clearCache(id);
+    return { source: registry.statusOf(id) };
   });
 
   app.post('/api/backup/export', async (request) => {
@@ -550,6 +571,7 @@ async function main(): Promise<void> {
       password: String(body.password ?? ''),
       includeSessions: Boolean(body.includeSessions),
       policy: loadPolicy(),
+      sourcePolicies: loadSourcePolicies(),
       states: registry.exportEnabledStates(),
       library: db.listLibrary(),
     });
@@ -572,7 +594,17 @@ async function main(): Promise<void> {
     if (body.backup === undefined || body.backup === null) throw new SourceError('NOT_CONFIGURED', '缺少备份内容');
     const payload = parseBackup(body.backup, String(body.password ?? ''));
     const policyPatch = sanitizePolicyPatch((payload.policy ?? {}) as Partial<Policy>);
-    if (Object.keys(policyPatch).length > 0) savePolicy(policyPatch);
+    let defaultPolicyChanged = false;
+    if (Object.keys(policyPatch).length > 0) {
+      const beforePolicy = loadPolicy();
+      const nextPolicy = savePolicy(policyPatch);
+      defaultPolicyChanged = JSON.stringify(beforePolicy) !== JSON.stringify(nextPolicy);
+    }
+    const sourcePolicyResult =
+      payload.sourcePolicies !== undefined
+        ? replaceSourcePolicies(payload.sourcePolicies)
+        : { imported: 0, changed: false };
+    if (defaultPolicyChanged || sourcePolicyResult.changed) http.clearCache();
     const statesChanged = registry.applyEnabledStates(payload.sources);
     let sessionsImported = 0;
     if (payload.includesSessions && payload.sessions) {
@@ -602,7 +634,8 @@ async function main(): Promise<void> {
       }
     }
     return {
-      policy: Object.keys(policyPatch).length > 0,
+      policy: defaultPolicyChanged,
+      sourcePolicies: sourcePolicyResult.changed,
       statesChanged,
       sessionsImported,
       progressUpdated,

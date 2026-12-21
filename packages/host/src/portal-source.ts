@@ -15,11 +15,13 @@ export interface PortalJsonSpec {
   author?: string;
   cover?: string;
   url?: string;
+  hasMore?: string;
 }
 
 export interface PortalSearchSpec {
   url: string;
   waitMs?: number;
+  pageSize?: number;
   resultSelector?: string;
   itemSelector?: string;
   titleSelector?: string;
@@ -31,6 +33,7 @@ export interface PortalSearchSpec {
   queryTemplate?: string;
   nameTemplate?: string;
   webOnly?: boolean;
+  searchOnly?: boolean;
   note?: string;
 }
 
@@ -48,6 +51,8 @@ export interface PortalSpec {
   category?: 'book' | 'paper';
   experimental?: boolean;
   timeoutMs?: number;
+  searchPriority?: number;
+  defaultEnabled?: boolean;
   auth: AuthConfig;
   search: PortalSearchSpec;
 }
@@ -74,6 +79,7 @@ interface ExtractOutcome {
   items: RawPortalItem[];
   finalUrl: string;
   bodyText: string;
+  hasMore: boolean;
 }
 
 export function validatePortalSpec(raw: unknown): { spec?: PortalSpec; errors: string[] } {
@@ -85,18 +91,23 @@ export function validatePortalSpec(raw: unknown): { spec?: PortalSpec; errors: s
   }
   if (r.type !== 'portal') errors.push('type 必须为 "portal"');
   const auth = r.auth as Record<string, unknown> | undefined;
-  if (!auth || auth.type !== 'browser-session') errors.push('门户书源 auth.type 必须为 "browser-session"');
+  if (!auth || (auth.type !== 'browser-session' && auth.type !== 'none')) {
+    errors.push('门户书源 auth.type 必须为 "browser-session" 或 "none"');
+  }
   const search = r.search as Record<string, unknown> | undefined;
   if (!search || typeof search.url !== 'string' || !search.url.trim()) errors.push('search.url 必须是非空字符串');
   if (errors.length > 0) return { errors };
   return { spec: raw as PortalSpec, errors: [] };
 }
 
-function fillKeyword(tpl: string, keyword: string, search: PortalSearchSpec): string {
+function fillKeyword(tpl: string, keyword: string, search: PortalSearchSpec, page: number): string {
   const exprKw = keyword.replace(/\\/g, '\\\\').replace(/"/g, '\\"');
   const b64 = (value: string) => Buffer.from(value, 'utf8').toString('base64');
+  const offset = Math.max(0, (page - 1) * (search.pageSize ?? 20));
   return tpl
     .replace(/\{\{\s*keyword\s*\}\}/g, encodeURIComponent(keyword))
+    .replace(/\{\{\s*page\s*\}\}/g, String(page))
+    .replace(/\{\{\s*offset\s*\}\}/g, String(offset))
     .replace(/\{\{\s*queryB64\s*\}\}/g, search.queryTemplate ? encodeURIComponent(b64(search.queryTemplate.replace(/\{keyword\}/g, exprKw))) : '')
     .replace(/\{\{\s*nameB64\s*\}\}/g, search.nameTemplate ? encodeURIComponent(b64(search.nameTemplate.replace(/\{keyword\}/g, exprKw))) : '');
 }
@@ -148,6 +159,8 @@ export class PortalRuntime implements SourceRuntime {
       auth: spec.auth,
       experimental: spec.experimental,
       timeoutMs: spec.timeoutMs,
+      searchPriority: spec.searchPriority,
+      defaultEnabled: spec.defaultEnabled,
     };
   }
 
@@ -157,7 +170,11 @@ export class PortalRuntime implements SourceRuntime {
       throw new SourceError('UNSUPPORTED', searchSpec.note || '该来源仅提供官网登录与阅读入口，请在登录后于官网内检索');
     }
     const keyword = query.keyword.trim();
-    const url = fillKeyword(searchSpec.url, keyword, searchSpec);
+    const page = Math.max(1, Math.floor(query.page || 1));
+    if (page > 1 && !/\{\{\s*(page|offset)\s*\}\}/.test(searchSpec.url)) {
+      return { books: [], page, hasMore: false };
+    }
+    const url = fillKeyword(searchSpec.url, keyword, searchSpec, page);
     const extractSpec: PortalExtractSpec = {
       resultSelector: searchSpec.resultSelector || 'a[href]',
       itemSelector: searchSpec.itemSelector || 'li, [class*="item"], [class*="card"], [class*="book"]',
@@ -215,9 +232,18 @@ export class PortalRuntime implements SourceRuntime {
               items.push({ href, bookId, title, author, cover });
               if (items.length >= 30) break;
             }
-            return { items, finalUrl: location.href, bodyText: rawText.slice(0, 2000) };
+            const hasMoreRaw = spec.json.hasMore ? pick(data, spec.json.hasMore) : undefined;
+            const hasMore =
+              typeof hasMoreRaw === 'boolean'
+                ? hasMoreRaw
+                : typeof hasMoreRaw === 'number'
+                  ? hasMoreRaw !== 0
+                  : typeof hasMoreRaw === 'string'
+                    ? hasMoreRaw === '1' || hasMoreRaw.toLowerCase() === 'true'
+                    : false;
+            return { items, finalUrl: location.href, bodyText: rawText.slice(0, 2000), hasMore };
           } catch {
-            return { items: [], finalUrl: location.href, bodyText: rawText.slice(0, 2000) };
+            return { items: [], finalUrl: location.href, bodyText: rawText.slice(0, 2000), hasMore: false };
           }
         }
         const anchors = Array.from(document.querySelectorAll(spec.resultSelector)) as HTMLAnchorElement[];
@@ -268,6 +294,7 @@ export class PortalRuntime implements SourceRuntime {
           items,
           finalUrl: location.href,
           bodyText: (document.body?.innerText || '').slice(0, 2000),
+          hasMore: false,
         };
       }, extractSpec);
     });
@@ -278,15 +305,21 @@ export class PortalRuntime implements SourceRuntime {
         this.onRisk?.(outcome.finalUrl || url, 'verify', reason);
         throw new SourceError('VERIFY_REQUIRED', '站点要求人机验证，请稍后再试或直接在浏览器中打开官网页面');
       }
-      const looksLogin = /login|signin|passport/i.test(outcome.finalUrl) || /登录|扫码/.test(outcome.bodyText);
+      const looksLogin =
+        this.spec.auth?.type !== 'none' &&
+        (/login|signin|passport/i.test(outcome.finalUrl) || /登录|扫码/.test(outcome.bodyText));
       if (looksLogin) {
         throw new SourceError('LOGIN_REQUIRED', '需要先登录该站点（请在书源管理页打开登录窗口）');
       }
-      return { books: [], page: query.page, hasMore: false };
+      return { books: [], page, hasMore: false };
     }
 
     const books: Book[] = outcome.items.map((item) => {
-      const onlineReadUrl = searchSpec.readerUrl ? applyReaderTemplate(searchSpec.readerUrl, item) : item.href;
+      const onlineReadUrl = searchSpec.searchOnly
+        ? undefined
+        : searchSpec.readerUrl
+          ? applyReaderTemplate(searchSpec.readerUrl, item)
+          : item.href;
       const authors = item.author ? item.author.split(/\s*[\/、,，]\s*/).filter(Boolean) : [];
       const book: Book = {
         id: `${this.spec.id}:${item.bookId}`,
@@ -304,7 +337,7 @@ export class PortalRuntime implements SourceRuntime {
       if (item.cover) book.cover = item.cover;
       return book;
     });
-    return { books, page: query.page, hasMore: false };
+    return { books, page, hasMore: outcome.hasMore && books.length > 0 };
   }
 
   async verifySession(): Promise<SessionCheck> {

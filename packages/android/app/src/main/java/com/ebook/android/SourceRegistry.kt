@@ -127,6 +127,8 @@ class SourceRegistry(
             if (sources[originalId]?.custom != true) throw SourceError("NOT_FOUND", "原自定义书源不存在")
             customSources.delete(originalId)
             sources.remove(originalId)
+            policyStore.migrateSourcePolicy(originalId, id)
+            cleanupResidue(originalId)
         }
         if (sources[id]?.custom != true) {
             val existing = sources[id]
@@ -134,6 +136,7 @@ class SourceRegistry(
         }
         val saved = customSources.save(definition)
         registerManifest(saved, custom = true, file = customSources.fileFor(id))
+        httpClient.clearCache(id)
         saveState()
         return status(sources.getValue(id))
     }
@@ -143,6 +146,7 @@ class SourceRegistry(
         if (!entry.custom) throw SourceError("FORBIDDEN", "内置书源不可删除")
         customSources.delete(id)
         sources.remove(id)
+        policyStore.clearSourcePolicy(id)
         cleanupResidue(id)
         saveState()
     }
@@ -281,7 +285,11 @@ class SourceRegistry(
             deleteFileSafe(oldDir)
         }
         val oldId = old?.id
-        if (old != null && old.id != newId) cleanupResidue(old.id)
+        if (old != null && old.id != newId) {
+            policyStore.migrateSourcePolicy(old.id, newId)
+            cleanupResidue(old.id)
+        }
+        httpClient.clearCache(newId)
         reloadFromDisk()
         val message = when {
             old == null -> "已创建插件书源"
@@ -330,7 +338,11 @@ class SourceRegistry(
         safeWriteFile(targetFile, text)
         val oldId = old?.id
         if (oldFile != null && oldFile.canonicalFile != targetFile.canonicalFile) deleteFileSafe(oldFile)
-        if (old != null && old.id != newId) cleanupResidue(old.id)
+        if (old != null && old.id != newId) {
+            policyStore.migrateSourcePolicy(old.id, newId)
+            cleanupResidue(old.id)
+        }
+        httpClient.clearCache(newId)
         reloadFromDisk()
         val message = when {
             old == null -> "已创建书源"
@@ -347,6 +359,7 @@ class SourceRegistry(
         val file = entry.file
         if (file != null) deleteFileSafe(file)
         sources.remove(sourceId)
+        policyStore.clearSourcePolicy(sourceId)
         cleanupResidue(sourceId)
         saveState()
         return JsonObject().apply {
@@ -439,6 +452,7 @@ class SourceRegistry(
         sources.remove(id)
         registerManifest(manifest, custom = entry.custom, file = file)
         sources[id]?.enabled = wasEnabled
+        httpClient.clearCache(id)
         saveState()
         addLog(id, "已重新加载书源")
     }
@@ -447,6 +461,17 @@ class SourceRegistry(
         sources[id] ?: throw SourceError("NOT_FOUND", "书源不存在")
         httpClient.clearCooldown(id)
         addLog(id, "冷却已解除")
+    }
+
+    fun setSourcePolicy(sourceId: String, policyEl: JsonElement?): JsonObject {
+        val entry = sources[sourceId] ?: throw SourceError("NOT_FOUND", "书源不存在：$sourceId")
+        policyStore.saveSourcePolicy(sourceId, policyEl)
+        httpClient.clearCache(sourceId)
+        return status(entry)
+    }
+
+    fun clearHttpCache(sourceId: String? = null) {
+        httpClient.clearCache(sourceId)
     }
 
     fun clearSession(id: String): JsonObject {
@@ -719,6 +744,11 @@ class SourceRegistry(
         addProperty("custom", entry.custom)
         addProperty("requiresBrowser", entry.requiresBrowser)
         add("auth", entry.auth)
+        add("policy", JsonObject().apply {
+            add("override", policyStore.sourcePolicyOverride(entry.id) ?: JsonObject())
+            add("effective", policyStore.effectiveFor(entry.id).toSourcePolicyJson())
+            add("manifest", manifestPolicyJson(entry.manifest))
+        })
         addProperty("canBrowserLogin", entry.canBrowserLogin())
         addProperty("canImportCookie", true)
         addProperty("canImportToken", true)
@@ -736,6 +766,25 @@ class SourceRegistry(
     }
 
     private fun SourceEntry.canBrowserLogin(): Boolean = false
+
+    private fun Policy.toSourcePolicyJson(): JsonObject = JsonObject().apply {
+        addProperty("userAgent", userAgent)
+        addProperty("defaultRps", defaultRps)
+        addProperty("requestTimeoutMs", requestTimeoutMs)
+        addProperty("cacheTtlMs", cacheTtlMs)
+        addProperty("maxRetries", maxRetries)
+        addProperty("proxy", proxy)
+    }
+
+    private fun manifestPolicyJson(manifest: JsonObject): JsonObject = JsonObject().apply {
+        val rate = manifest.get("rateLimit")?.takeIf { it.isJsonObject }?.asJsonObject
+        val rps = rate?.dbl("rps", 0.0) ?: 0.0
+        if (rps > 0) addProperty("rps", rps)
+        val timeoutMs = manifest.get("timeoutMs")?.takeIf { it.isJsonPrimitive }?.asIntOrNull()
+        if (timeoutMs != null && timeoutMs > 0) addProperty("timeoutMs", timeoutMs)
+        val proxy = manifest.str("proxy").trim().lowercase()
+        if (proxy == "direct" || proxy == "default") addProperty("proxy", proxy)
+    }
 
     private fun sessionInfo(id: String): JsonObject {
         val cookieCount = httpClient.cookieCount(id)
@@ -821,8 +870,8 @@ class SourceRegistry(
             "portal" -> PortalSource(manifest, httpClient) { true }
             else -> null
         }
-        val rps = manifestRateLimit(manifest, policyStore.current.defaultRps)
-        if (runtime != null) httpClient.setRateLimit(id, rps)
+        val manifestRps = manifest.get("rateLimit")?.takeIf { it.isJsonObject }?.asJsonObject?.dbl("rps", 0.0) ?: 0.0
+        httpClient.setRateLimit(id, if (manifestRps > 0) manifestRps else 0.0)
         val enabled = readStateEnabled(id, true)
         val entry = SourceEntry(
             id = id,
@@ -945,6 +994,7 @@ class SourceRegistry(
     private fun cleanupResidue(id: String) {
         runCatching { httpClient.clearSession(id) }
         runCatching { httpClient.clearCooldown(id) }
+        runCatching { httpClient.clearCache(id) }
         synchronized(globalBooks) {
             globalBooks.entries.removeAll { it.value.sourceId == id }
         }

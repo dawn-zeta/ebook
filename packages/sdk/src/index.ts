@@ -61,6 +61,25 @@ export interface SessionCheck {
   message?: string;
 }
 
+export interface SourceReadInput {
+  url: string;
+  refresh?: boolean;
+}
+
+export interface SourceReadResult {
+  url: string;
+  title: string;
+  authors?: string;
+  html: string;
+  textLength?: number;
+  prevUrl?: string;
+  nextUrl?: string;
+  prevLabel?: string;
+  nextLabel?: string;
+  truncated?: boolean;
+  downloads?: DownloadOption[];
+}
+
 export interface HttpRequestOptions {
   method?: string;
   headers?: Record<string, string>;
@@ -98,6 +117,7 @@ export interface SourceContext {
 
 export interface BookSource {
   search(query: SearchQuery): Promise<SearchPage>;
+  readOnline?(input: SourceReadInput): Promise<SourceReadResult>;
   resolveDownload?(bookId: string, format: string): Promise<ResolvedDownload>;
   verifySession?(): Promise<SessionCheck>;
 }
@@ -144,5 +164,7 @@ export interface SourceManifest {
   auth?: AuthConfig;
   experimental?: boolean;
   timeoutMs?: number;
+  searchPriority?: number;
+  defaultEnabled?: boolean;
   config?: Record<string, { label: string; default?: string }>;
 }

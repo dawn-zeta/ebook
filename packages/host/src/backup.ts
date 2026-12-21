@@ -4,7 +4,7 @@ import path from 'node:path';
 import { BACKUP_DIR, SESSION_DIR } from './config.ts';
 import type { LibraryRecord } from './db.ts';
 import { SourceError } from './errors.ts';
-import type { Policy } from './policy.ts';
+import type { Policy, PolicyOverride } from './policy.ts';
 
 export interface BackupLibraryItem {
   id: string;
@@ -26,6 +26,7 @@ export interface BackupPayload {
   version: 1;
   exportedAt: string;
   policy: Policy;
+  sourcePolicies?: Record<string, PolicyOverride>;
   sources: Record<string, { enabled: boolean }>;
   includesSessions: boolean;
   sessions?: Record<string, BackupSessionEntry>;
@@ -82,6 +83,7 @@ export function exportBackup(opts: {
   password?: string;
   includeSessions: boolean;
   policy: Policy;
+  sourcePolicies?: Record<string, PolicyOverride>;
   states: Record<string, { enabled: boolean }>;
   library: LibraryRecord[];
 }): BackupExportResult {
@@ -97,6 +99,7 @@ export function exportBackup(opts: {
     version: 1,
     exportedAt: createdAt,
     policy: opts.policy,
+    sourcePolicies: opts.sourcePolicies ?? {},
     sources: opts.states,
     includesSessions: opts.includeSessions,
     library: opts.library.map((item) => ({

@@ -1,10 +1,11 @@
 <script setup lang="ts">
-import { computed, onBeforeUnmount, ref, watch } from 'vue';
+import { computed, nextTick, onBeforeUnmount, ref, watch } from 'vue';
 import { useRoute, useRouter } from 'vue-router';
 import {
   api,
   ApiError,
   errorMessage,
+  formatBytes,
   type BrowserAvailability,
   type DownloadOption,
   type OnlineReadPage,
@@ -25,10 +26,176 @@ const busyLogin = ref(false);
 const feedback = ref('');
 const browserError = ref('');
 const busyDownload = ref('');
+const busySave = ref(false);
+const savedLibraryId = ref('');
 const downloadFeedback = ref('');
 const downloadError = ref('');
 let runSeq = 0;
 let loadedSourceId = '';
+
+const contentViewport = ref<HTMLElement | null>(null);
+const contentEl = ref<HTMLElement | null>(null);
+const internalOffsets = ref<number[]>([0]);
+const internalPage = ref(0);
+const internalPaged = ref(false);
+const viewportHeight = ref(480);
+let measureTimer: number | undefined;
+let contentObserver: ResizeObserver | null = null;
+
+const internalPageCount = computed(() => Math.max(1, internalOffsets.value.length));
+const canPrevPage = computed(() => Boolean(page.value?.prevUrl) || (internalPaged.value && internalPage.value > 0));
+const canNextPage = computed(() => {
+  if (page.value?.nextUrl) return true;
+  return internalPaged.value && internalPage.value < internalPageCount.value - 1;
+});
+const pageTransform = computed(() => {
+  if (!internalPaged.value) return undefined;
+  const index = Math.max(0, Math.min(internalPage.value, internalOffsets.value.length - 1));
+  return { transform: `translateY(-${internalOffsets.value[index] ?? 0}px)` };
+});
+
+function disconnectContentObserver() {
+  if (contentObserver) {
+    contentObserver.disconnect();
+    contentObserver = null;
+  }
+  if (measureTimer) {
+    window.clearTimeout(measureTimer);
+    measureTimer = undefined;
+  }
+}
+
+function resetInternalPaging() {
+  disconnectContentObserver();
+  internalOffsets.value = [0];
+  internalPage.value = 0;
+  internalPaged.value = false;
+  viewportHeight.value = Math.max(300, Math.min(900, Math.floor(window.innerHeight - 280)));
+}
+
+function scheduleMeasure(delay = 80) {
+  if (!page.value) return;
+  if (measureTimer) window.clearTimeout(measureTimer);
+  measureTimer = window.setTimeout(() => {
+    measureTimer = undefined;
+    measureInternalPages();
+  }, delay);
+}
+
+function measureInternalPages() {
+  const content = contentEl.value;
+  if (!content || !page.value) {
+    internalPaged.value = false;
+    internalOffsets.value = [0];
+    internalPage.value = 0;
+    return;
+  }
+  const vh = Math.max(300, Math.min(900, Math.floor(window.innerHeight - 280)));
+  viewportHeight.value = vh;
+  if (page.value.prevUrl || page.value.nextUrl) {
+    internalPaged.value = false;
+    internalOffsets.value = [0];
+    internalPage.value = 0;
+    return;
+  }
+  const total = Math.ceil(content.scrollHeight);
+  if (!Number.isFinite(total) || total <= vh + 4) {
+    internalPaged.value = false;
+    internalOffsets.value = [0];
+    internalPage.value = 0;
+    return;
+  }
+  const contentRect = content.getBoundingClientRect();
+  const blockEls = Array.from(
+    content.querySelectorAll('p, h1, h2, h3, h4, h5, h6, figure, img, figcaption, li, pre, blockquote, table, tr, hr, dt, dd'),
+  ) as HTMLElement[];
+  const blocks = blockEls
+    .map((el) => {
+      const r = el.getBoundingClientRect();
+      return { top: r.top - contentRect.top, bottom: r.bottom - contentRect.top, height: r.height };
+    })
+    .filter((b) => b.height > 1 && b.bottom > 1 && b.top < total - 1);
+  const minStep = Math.max(80, Math.floor(vh * 0.35));
+  const offsets = [0];
+  let cur = 0;
+  for (let guard = 0; guard < 500; guard++) {
+    if (cur + vh >= total - 4) break;
+    const limit = cur + vh;
+    let crossingTop = 0;
+    for (const b of blocks) {
+      if (b.top > cur + 8 && b.top < limit && b.bottom > limit + 2) {
+        if (crossingTop === 0 || b.top < crossingTop) crossingTop = b.top;
+      }
+    }
+    let next = crossingTop > cur + minStep ? crossingTop : limit;
+    next = Math.round(next);
+    if (next <= cur + 20) next = Math.round(limit);
+    offsets.push(next);
+    cur = next;
+  }
+  if (offsets.length <= 1) {
+    internalPaged.value = false;
+    internalOffsets.value = [0];
+    internalPage.value = 0;
+    return;
+  }
+  internalOffsets.value = offsets;
+  internalPaged.value = true;
+  internalPage.value = Math.max(0, Math.min(internalPage.value, offsets.length - 1));
+}
+
+function prepareContentMedia() {
+  const content = contentEl.value;
+  if (!content) return;
+  content.querySelectorAll('img').forEach((node) => {
+    const img = node as HTMLImageElement;
+    if (img.loading === 'lazy' || img.getAttribute('loading') === 'lazy') img.loading = 'eager';
+  });
+}
+
+function attachContentObserver() {
+  if (contentObserver) contentObserver.disconnect();
+  const content = contentEl.value;
+  if (!content || typeof ResizeObserver === 'undefined') return;
+  contentObserver = new ResizeObserver(() => scheduleMeasure(80));
+  contentObserver.observe(content);
+}
+
+async function setupInternalPaging() {
+  resetInternalPaging();
+  if (!page.value) return;
+  await nextTick();
+  if (!page.value || !contentEl.value) return;
+  prepareContentMedia();
+  attachContentObserver();
+  measureInternalPages();
+}
+
+function onContentMediaLoad() {
+  scheduleMeasure(100);
+}
+
+function onWindowResize() {
+  if (page.value) scheduleMeasure(120);
+}
+
+function goPrevPage() {
+  if (!page.value) return;
+  if (page.value.prevUrl) {
+    navigateTo(page.value.prevUrl);
+    return;
+  }
+  if (internalPaged.value && internalPage.value > 0) internalPage.value -= 1;
+}
+
+function goNextPage() {
+  if (!page.value) return;
+  if (page.value.nextUrl) {
+    navigateTo(page.value.nextUrl);
+    return;
+  }
+  if (internalPaged.value && internalPage.value < internalOffsets.value.length - 1) internalPage.value += 1;
+}
 
 function queryString(key: string): string {
   const v = route.query[key];
@@ -87,6 +254,7 @@ const downloadAuthors = computed(() => {
 async function downloadOption(opt: DownloadOption) {
   const format = opt.format.trim().toLowerCase();
   busyDownload.value = format;
+  savedLibraryId.value = '';
   downloadFeedback.value = '';
   downloadError.value = '';
   try {
@@ -110,6 +278,37 @@ async function downloadOption(opt: DownloadOption) {
   }
 }
 
+async function saveReadable() {
+  const src = sourceId.value;
+  const current = page.value;
+  if (!src || !current) return;
+  busySave.value = true;
+  savedLibraryId.value = '';
+  downloadFeedback.value = '';
+  downloadError.value = '';
+  try {
+    const data = await api<{
+      download: { id: string; format: string; bytes: number };
+      libraryItem: { id: string; format: string };
+    }>(`/api/sources/${encodeURIComponent(src)}/online-read/download`, {
+      method: 'POST',
+      body: {
+        url: current.url || targetUrl.value,
+        bookId: routeBookId.value || undefined,
+        title: downloadTitle.value,
+        authors: downloadAuthors.value,
+      },
+    });
+    savedLibraryId.value = data.libraryItem.id;
+    const fmtLabel = data.libraryItem.format === 'pdf' ? 'PDF' : data.libraryItem.format.toUpperCase();
+    downloadFeedback.value = `已保存到图书馆（${fmtLabel}，${formatBytes(data.download.bytes)}）`;
+  } catch (err) {
+    downloadError.value = `保存失败：${errorMessage(err)}`;
+  } finally {
+    busySave.value = false;
+  }
+}
+
 const displayTitle = computed(() => page.value?.title || bookTitle.value || '在线阅读');
 const displayAuthors = computed(() => bookAuthors.value || page.value?.authors || '');
 const displaySourceName = computed(() => page.value?.sourceName || sourceInfo.value?.name || sourceId.value || '');
@@ -127,7 +326,7 @@ const errorHint = computed(() => {
       return '站点触发了限流或人机验证，请稍后再试，或直接在浏览器中打开官网页面。';
     case 'TIMEOUT':
     case 'NETWORK':
-      return '网络请求超时或无法连接，请检查网络或在「请求策略」中配置可用代理后重试。';
+      return '网络请求超时或无法连接，请检查网络或在「请求策略」中为该书源或默认策略配置可用代理后重试。';
     case 'URL_BLOCKED':
       return '该链接不属于当前书源的站点域名，已阻止访问。';
     case 'PARSE':
@@ -159,9 +358,11 @@ async function load(refresh: boolean) {
   errorCode.value = '';
   feedback.value = '';
   browserError.value = '';
+  savedLibraryId.value = '';
   downloadFeedback.value = '';
   downloadError.value = '';
   page.value = null;
+  resetInternalPaging();
   if (src !== loadedSourceId) {
     loadedSourceId = src;
     sourceInfo.value = null;
@@ -181,6 +382,8 @@ async function load(refresh: boolean) {
     if (seq !== runSeq) return;
     page.value = data.page;
     document.title = `${data.page.title || bookTitle.value || '在线阅读'} · EBook`;
+    loading.value = false;
+    await setupInternalPaging();
   } catch (err) {
     if (seq !== runSeq) return;
     page.value = null;
@@ -271,7 +474,11 @@ watch(
   { immediate: true },
 );
 
+window.addEventListener('resize', onWindowResize);
+
 onBeforeUnmount(() => {
+  window.removeEventListener('resize', onWindowResize);
+  disconnectContentObserver();
   runSeq++;
 });
 </script>
@@ -296,6 +503,15 @@ onBeforeUnmount(() => {
         >
           {{ busyDownload === opt.format.toLowerCase() ? '提交中…' : `下载 ${(opt.label || opt.format).toUpperCase()}` }}
         </button>
+        <button
+          v-if="page && downloads.length === 0"
+          class="btn btn-sm btn-primary"
+          :disabled="busySave || loading"
+          title="把当前在线阅读内容生成 PDF（浏览器不可用时保存为 HTML）并加入图书馆"
+          @click="saveReadable"
+        >
+          {{ busySave ? '保存中…' : '下载已读内容' }}
+        </button>
         <button class="btn btn-sm" :disabled="loading" @click="reload">刷新</button>
         <button class="btn btn-sm" :disabled="busyExternal || !targetUrl" :title="page?.url || targetUrl" @click="openInBrowser">
           {{ busyExternal ? '打开中…' : '在浏览器打开原网页' }}
@@ -305,7 +521,9 @@ onBeforeUnmount(() => {
 
     <div v-if="downloadFeedback" class="ok-box small online-banner">
       {{ downloadFeedback }}
-      <RouterLink to="/downloads" class="download-link">查看下载进度 →</RouterLink>
+      <RouterLink v-if="savedLibraryId" :to="`/read/${savedLibraryId}`" class="download-link">立即阅读 →</RouterLink>
+      <RouterLink v-if="savedLibraryId" to="/library" class="download-link">去图书馆 →</RouterLink>
+      <RouterLink v-else to="/downloads" class="download-link">查看下载进度 →</RouterLink>
     </div>
     <div v-if="downloadError" class="error-box small online-banner">{{ downloadError }}</div>
     <div v-if="feedback" class="info-box small online-banner">{{ feedback }}</div>
@@ -314,7 +532,7 @@ onBeforeUnmount(() => {
     <div v-if="loading" class="card online-loading">
       <span class="spin"></span>
       <div>
-        <div>正在获取官网页面并提取正文…</div>
+        <div>正在获取原文并提取正文…</div>
         <div class="small muted">
           {{ browserAvailable ? '页面依赖脚本渲染时会自动改用本机 Chromium 内核浏览器等待渲染完成。' : '当前未检测到可用浏览器，仅使用静态抓取；需要脚本渲染的页面会给出提示。' }}
         </div>
@@ -340,29 +558,39 @@ onBeforeUnmount(() => {
     </div>
 
     <article v-else-if="page" class="reader-surface online-surface">
-      <div class="online-content" v-html="page.html" @click="onContentClick"></div>
+      <div
+        ref="contentViewport"
+        class="online-viewport"
+        :class="{ paged: internalPaged }"
+        :style="internalPaged ? { height: `${viewportHeight}px` } : undefined"
+        @load.capture="onContentMediaLoad"
+      >
+        <div ref="contentEl" class="online-content" :style="pageTransform" v-html="page.html" @click="onContentClick"></div>
+      </div>
       <div v-if="page.truncated" class="warn-box small online-truncated">内容较长，已截断显示；可点击「在浏览器打开原网页」查看完整页面。</div>
       <div class="online-foot">
         <div class="online-nav">
           <button
             class="btn btn-sm"
-            :disabled="!page.prevUrl"
+            :disabled="!canPrevPage"
             :title="page.prevLabel || '上一页'"
-            @click="page.prevUrl && navigateTo(page.prevUrl)"
+            @click="goPrevPage"
           >
             ← 上一页
           </button>
+          <span v-if="internalPaged" class="small muted online-page-indicator">第 {{ internalPage + 1 }} / {{ internalPageCount }} 页</span>
           <button
             class="btn btn-sm"
-            :disabled="!page.nextUrl"
+            :disabled="!canNextPage"
             :title="page.nextLabel || '下一页'"
-            @click="page.nextUrl && navigateTo(page.nextUrl)"
+            @click="goNextPage"
           >
             下一页 →
           </button>
         </div>
         <div class="small muted online-meta">
-          内容提取自 {{ page.siteName || displaySourceName }} 官网页面<template v-if="page.mode === 'rendered'">（脚本渲染）</template>
+          <template v-if="page.mode === 'api'">内容来自 {{ page.siteName || displaySourceName }} 官方接口</template>
+          <template v-else>内容提取自 {{ page.siteName || displaySourceName }} 官网页面<template v-if="page.mode === 'rendered'">（脚本渲染）</template></template>
           · <button class="link-btn" @click="openInBrowser">在浏览器打开原网页</button>
         </div>
       </div>
@@ -479,6 +707,19 @@ onBeforeUnmount(() => {
   line-height: 1.9;
   color: var(--ink, #2b2a26);
   overflow-wrap: anywhere;
+}
+
+.online-viewport {
+  position: relative;
+}
+
+.online-viewport.paged {
+  overflow: hidden;
+}
+
+.online-viewport.paged .online-content {
+  transition: transform 0.22s ease;
+  will-change: transform;
 }
 
 .online-content :deep(h1),
@@ -625,7 +866,12 @@ onBeforeUnmount(() => {
 .online-nav {
   display: flex;
   justify-content: space-between;
+  align-items: center;
   gap: 10px;
+}
+
+.online-page-indicator {
+  white-space: nowrap;
 }
 
 .online-meta {

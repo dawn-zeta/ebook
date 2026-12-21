@@ -7,10 +7,13 @@ import type {
   SearchQuery,
   SessionCheck,
   SourceManifest,
+  SourceReadInput,
+  SourceReadResult,
 } from '../../sdk/src/index.ts';
 import type { HttpClient, SourceProfile } from './http-client.ts';
 import { SourceError, toSourceError, type SourceErrorCode } from './errors.ts';
 import { ROOT_DIR } from './config.ts';
+import { sourceOperationTimeoutMs } from './policy.ts';
 import type { SourceRuntime } from './source-types.ts';
 
 const here = path.dirname(fileURLToPath(import.meta.url));
@@ -54,6 +57,8 @@ export class PluginRuntime implements SourceRuntime {
   private seq = 1;
   private startPromise: Promise<void> | null = null;
   private broken = false;
+  private readOnlineCapable = false;
+  private resolveDownloadCapable = false;
   private logs: LogEntry[] = [];
 
   constructor(manifest: SourceManifest, pluginDir: string, http: HttpClient) {
@@ -172,7 +177,11 @@ export class PluginRuntime implements SourceRuntime {
     if (this.child && !this.broken) return;
     this.startPromise = (async () => {
       this.spawn();
-      await this.callRaw('init', { manifest: this.manifest, pluginDir: this.pluginDir }, 20000);
+      const caps = (await this.callRaw('init', { manifest: this.manifest, pluginDir: this.pluginDir }, 10000, 2000)) as
+        | { readOnline?: boolean; resolveDownload?: boolean }
+        | null;
+      this.readOnlineCapable = caps?.readOnline === true;
+      this.resolveDownloadCapable = caps?.resolveDownload === true;
     })().catch((err) => {
       this.startPromise = null;
       this.kill();
@@ -181,7 +190,7 @@ export class PluginRuntime implements SourceRuntime {
     return this.startPromise;
   }
 
-  private callRaw(method: string, params: Record<string, unknown>, timeoutMs: number): Promise<unknown> {
+  private callRaw(method: string, params: Record<string, unknown>, timeoutMs: number, extraMs = 0): Promise<unknown> {
     return new Promise((resolve, reject) => {
       if (!this.child?.connected) {
         reject(new SourceError('PLUGIN_ERROR', '插件子进程未运行'));
@@ -192,33 +201,58 @@ export class PluginRuntime implements SourceRuntime {
         this.pending.delete(id);
         this.broken = true;
         this.kill();
-        reject(new SourceError('TIMEOUT', `插件执行超时（${Math.round(timeoutMs / 1000)}s）`));
-      }, timeoutMs);
+        reject(new SourceError('TIMEOUT', `插件执行超时（${Math.round((timeoutMs + extraMs) / 1000)}s）`));
+      }, timeoutMs + extraMs);
       this.pending.set(id, { resolve, reject, timer });
-      this.child.send({ type: 'call', id, method, params });
+      this.child.send({ type: 'call', id, method, params, timeoutMs });
     });
   }
 
-  private async call(method: string, params: Record<string, unknown>, timeoutMs = 20000): Promise<unknown> {
+  // 超时后必须立刻杀掉仍处于 asyncify 挂起状态的子进程，否则下一次调用会复用损坏的沙箱。
+  private async callWithBudget(method: string, params: Record<string, unknown>, budgetMs: number): Promise<unknown> {
+    const deadline = Date.now() + budgetMs;
     await this.ensureStarted();
-    return this.callRaw(method, params, timeoutMs);
+    const remaining = deadline - Date.now() - 300;
+    if (remaining <= 0) {
+      this.broken = true;
+      this.kill();
+      throw new SourceError('TIMEOUT', `插件执行超时（${Math.round(budgetMs / 1000)}s）`);
+    }
+    return this.callRaw(method, params, remaining);
   }
 
   async search(query: SearchQuery): Promise<SearchPage> {
-    const result = (await this.call('search', { keyword: query.keyword, page: query.page }, this.manifest.timeoutMs ?? 15000)) as SearchPage;
+    const timeoutMs = sourceOperationTimeoutMs(this.manifest.id, this.manifest.timeoutMs ?? 15000);
+    const result = (await this.callWithBudget('search', { keyword: query.keyword, page: query.page }, timeoutMs)) as SearchPage;
     if (!result || !Array.isArray(result.books)) {
       throw new SourceError('PARSE', '插件返回的搜索结果格式不正确');
     }
     return result;
   }
 
+  async supportsReadOnline(): Promise<boolean> {
+    await this.ensureStarted();
+    return this.readOnlineCapable;
+  }
+
+  async readOnline(input: SourceReadInput): Promise<SourceReadResult> {
+    const base = Math.max(this.manifest.timeoutMs ?? 0, 45000);
+    const timeoutMs = sourceOperationTimeoutMs(this.manifest.id, base);
+    return (await this.callWithBudget('readOnline', { url: input.url, refresh: Boolean(input.refresh) }, timeoutMs)) as SourceReadResult;
+  }
+
+  async supportsResolveDownload(): Promise<boolean> {
+    await this.ensureStarted();
+    return this.resolveDownloadCapable;
+  }
+
   async resolveDownload(bookId: string, format: string): Promise<ResolvedDownload> {
-    return (await this.call('resolveDownload', { bookId, format }, 15000)) as ResolvedDownload;
+    return (await this.callWithBudget('resolveDownload', { bookId, format }, 15000)) as ResolvedDownload;
   }
 
   async verifySession(): Promise<SessionCheck> {
     try {
-      return (await this.call('verifySession', {}, 15000)) as SessionCheck;
+      return (await this.callWithBudget('verifySession', {}, 15000)) as SessionCheck;
     } catch (err) {
       const se = toSourceError(err);
       if (se.code === 'PLUGIN_ERROR' && /未实现 verifySession/.test(se.message)) {
@@ -240,6 +274,12 @@ export class PluginRuntime implements SourceRuntime {
       } catch {
         // ignore
       }
+    }
+    const err = new SourceError('PLUGIN_ERROR', '插件子进程已终止');
+    for (const [id, p] of this.pending) {
+      clearTimeout(p.timer);
+      p.reject(err);
+      this.pending.delete(id);
     }
   }
 

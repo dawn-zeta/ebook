@@ -3,21 +3,29 @@
   "name": "浙江图书馆（官网检索 / 馆外访问）",
   "version": "0.1.0",
   "type": "portal",
-  "description": "浙江图书馆官方入口（实验性）：检索通过官网搜索页进行，馆外数字资源需用本人读者证登录后在托管浏览器中访问；本软件不抓取受控内容。",
+  "description": "浙江图书馆官方入口（实验性）：检索通过官网搜索页进行，馆外数字资源需用本人读者证登录后在托管浏览器中访问，不抓取受控内容。",
   "homepage": "https://www.zjlib.cn/",
   "license": "external",
   "licenseNote": "馆藏数字资源受图书馆许可协议约束，需本人读者证登录并按官方规则使用",
-  "domains": ["www.zjlib.cn", "zjlib.cn"],
+  "domains": [
+    "www.zjlib.cn",
+    "zjlib.cn"
+  ],
   "experimental": true,
   "auth": {
     "type": "browser-session",
     "loginUrl": "https://www.zjlib.cn/",
-    "loginDomains": ["www.zjlib.cn", "zjlib.cn"]
+    "loginDomains": [
+      "www.zjlib.cn",
+      "zjlib.cn"
+    ]
   },
   "search": {
     "url": "https://www.zjlib.cn/search?searchWay=&q={{keyword}}",
     "waitMs": 4500,
     "resultSelector": "a[href*='bookDetail'], a[href*='/book/'], a[href*='/detail']",
     "itemSelector": "li, [class*='item'], [class*='card'], [class*='book']"
-  }
+  },
+  "defaultEnabled": true,
+  "searchPriority": -50
 }

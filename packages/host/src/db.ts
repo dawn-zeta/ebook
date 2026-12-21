@@ -244,6 +244,14 @@ export class AppDb {
     return Number(res.changes ?? 0);
   }
 
+  clearDownloadHistory(): { cleared: number; active: number } {
+    const activeRow = this.db
+      .prepare("SELECT COUNT(*) AS n FROM downloads WHERE status IN ('queued', 'running')")
+      .get() as { n?: number } | undefined;
+    const res = this.db.prepare("DELETE FROM downloads WHERE status IN ('done', 'error')").run();
+    return { cleared: Number(res.changes ?? 0), active: Number(activeRow?.n ?? 0) };
+  }
+
   createLibrary(input: CreateLibraryInput): LibraryRecord {
     const now = Date.now();
     this.db

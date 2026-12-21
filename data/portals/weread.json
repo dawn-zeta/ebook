@@ -3,12 +3,14 @@
   "name": "微信读书",
   "version": "1.0.0",
   "type": "portal",
-  "description": "通过微信读书官方网页检索书目，登录你自己的微信读书账号后，在应用内打开官方阅读页在线阅读（无法提取时可在浏览器中打开）；不提供下载、不破解 DRM。",
+  "description": "微信读书官方网页检索与在线阅读入口（需登录本人微信读书账号）。默认启用，结果仅在「其他在线渠道」折叠区单独汇总。不提供下载、不破解 DRM。",
   "homepage": "https://weread.qq.com/",
   "license": "external",
   "licenseNote": "内容受版权保护，仅提供官方检索与在线阅读入口，需要登录你自己的微信读书账号",
   "domains": ["weread.qq.com"],
   "experimental": false,
+  "searchPriority": -10,
+  "defaultEnabled": true,
   "auth": {
     "type": "browser-session",
     "loginUrl": "https://weread.qq.com/",
@@ -16,15 +18,17 @@
     "loginDomains": ["open.weixin.qq.com", "wx.qq.com", "weixin.qq.com"]
   },
   "search": {
-    "url": "https://weread.qq.com/web/search/global?keyword={{keyword}}",
+    "url": "https://weread.qq.com/web/search/global?keyword={{keyword}}&maxIdx={{offset}}&fragmentSize=20",
     "waitMs": 1500,
+    "pageSize": 20,
     "json": {
       "list": "books",
       "id": "bookInfo.bookId",
       "title": "bookInfo.title",
       "author": "bookInfo.author",
       "cover": "bookInfo.cover",
-      "url": "bookInfo.readerLink"
+      "url": "bookInfo.readerLink",
+      "hasMore": "hasMore"
     }
   }
 }

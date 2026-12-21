@@ -68,14 +68,17 @@ class HttpClient(
         sourceId: String? = null,
         maxBytes: Long = 12L * 1024 * 1024,
     ): FetchResult {
-        val policy = policyStore.current
+        val policy = policyStore.effectiveFor(sourceId)
         val target = UrlSafety.assertPublicHttpUrl(url)
         val host = hostFromUrl(target)
         val src = sourceId ?: host
         ensureCooldown(src)
-        rateLimit(src, host, policy.defaultRps)
+        val overrideRps = sourceId?.let { policyStore.sourceOverrideRps(it) }
+        val overrideUserAgent = sourceId?.let { policyStore.sourceOverrideUserAgent(it) }
+        val overrideTimeoutMs = sourceId?.let { policyStore.sourceOverrideTimeoutMs(it) }
+        rateLimit(src, host, policy.defaultRps, overrideRps)
 
-        val cacheKey = if (method.equals("GET", true)) "GET $target ${headers.entries.sortedBy { it.key }.joinToString("|")}" else null
+        val cacheKey = if (method.equals("GET", true)) "GET $src|$target ${headers.entries.sortedBy { it.key }.joinToString("|")}" else null
         if (cacheKey != null && policy.cacheTtlMs > 0) {
             val hit = requestCache[cacheKey]
             if (hit != null && System.currentTimeMillis() - hit.first < policy.cacheTtlMs) {
@@ -84,12 +87,13 @@ class HttpClient(
             }
         }
 
+        val effectiveTimeoutMs = overrideTimeoutMs ?: timeoutMs ?: policy.requestTimeoutMs
         var attempts = 0
         var lastError: Throwable? = null
         while (attempts <= policy.maxRetries) {
             attempts += 1
             try {
-                val res = perform(src, target, method, headers, body, timeoutMs ?: policy.requestTimeoutMs, maxBytes)
+                val res = perform(src, target, method, headers, body, effectiveTimeoutMs, maxBytes, policy, overrideUserAgent)
                 if (res.status == 429) {
                     val retry = retryAfterMs(res.headers)
                     setCooldown(src, retry.coerceAtLeast(30_000))
@@ -124,16 +128,20 @@ class HttpClient(
         body: String?,
         timeoutMs: Int,
         maxBytes: Long,
+        policy: Policy,
+        overrideUserAgent: String?,
     ): FetchResult {
         var current = target
         var redirectCount = 0
-        val allHeaders = LinkedHashMap<String, String>(defaultHeaders())
-        headers.forEach { (k, v) -> allHeaders[k] = v }
+        val allHeaders = LinkedHashMap<String, String>()
+        defaultHeaders(policy).forEach { (k, v) -> putHeader(allHeaders, k, v) }
+        headers.forEach { (k, v) -> putHeader(allHeaders, k, v) }
+        if (overrideUserAgent != null) putHeader(allHeaders, "User-Agent", overrideUserAgent)
         var lastOrigin = originOf(target)
 
         while (true) {
             val uri = URI(current)
-            val conn = openConnection(uri) as HttpURLConnection
+            val conn = openConnection(uri, policy) as HttpURLConnection
             conn.requestMethod = method.uppercase()
             conn.connectTimeout = timeoutMs
             conn.readTimeout = timeoutMs
@@ -141,9 +149,9 @@ class HttpClient(
             conn.useCaches = false
             allHeaders.entries.forEach { (k, v) -> if (v.isNotEmpty()) conn.setRequestProperty(k, v) }
             val cookieHeader = sessions.cookieHeader(uri.host)
-            if (cookieHeader.isNotBlank() && !allHeaders.containsKey("Cookie")) conn.setRequestProperty("Cookie", cookieHeader)
+            if (cookieHeader.isNotBlank() && !hasHeader(allHeaders, "Cookie")) conn.setRequestProperty("Cookie", cookieHeader)
             val token = sessions.authHeaderValue(src)
-            if (token.isNotBlank() && !allHeaders.containsKey("Authorization")) conn.setRequestProperty("Authorization", token)
+            if (token.isNotBlank() && !hasHeader(allHeaders, "Authorization")) conn.setRequestProperty("Authorization", token)
 
             if (!body.isNullOrEmpty() && method.uppercase() != "GET") {
                 conn.doOutput = true
@@ -167,9 +175,9 @@ class HttpClient(
                 UrlSafety.assertPublicHttpUrl(next)
                 val nextOrigin = originOf(next)
                 if (nextOrigin != lastOrigin) {
-                    allHeaders.remove("Cookie")
-                    allHeaders.remove("Authorization")
-                    allHeaders.remove("Referer")
+                    removeHeader(allHeaders, "Cookie")
+                    removeHeader(allHeaders, "Authorization")
+                    removeHeader(allHeaders, "Referer")
                     lastOrigin = nextOrigin
                 }
                 conn.disconnect()
@@ -184,8 +192,7 @@ class HttpClient(
         }
     }
 
-    private fun defaultHeaders(): Map<String, String> {
-        val policy = policyStore.current
+    private fun defaultHeaders(policy: Policy): Map<String, String> {
         return linkedMapOf(
             "User-Agent" to policy.userAgent,
             "Accept" to "application/json,text/html;q=0.9,text/plain;q=0.8,*/*;q=0.5",
@@ -193,8 +200,23 @@ class HttpClient(
         )
     }
 
-    private fun openConnection(uri: URI): java.net.URLConnection {
-        val proxy = policyStore.current.proxy.trim()
+    private fun putHeader(headers: MutableMap<String, String>, name: String, value: String) {
+        removeHeader(headers, name)
+        headers[name] = value
+    }
+
+    private fun removeHeader(headers: MutableMap<String, String>, name: String) {
+        val keys = headers.keys.iterator()
+        while (keys.hasNext()) {
+            if (keys.next().equals(name, ignoreCase = true)) keys.remove()
+        }
+    }
+
+    private fun hasHeader(headers: Map<String, String>, name: String): Boolean =
+        headers.keys.any { it.equals(name, ignoreCase = true) }
+
+    private fun openConnection(uri: URI, policy: Policy): java.net.URLConnection {
+        val proxy = policy.proxy.trim()
         if (proxy.isEmpty()) return uri.toURL().openConnection()
         val parsed = parseProxy(proxy) ?: return uri.toURL().openConnection()
         return uri.toURL().openConnection(parsed)
@@ -264,8 +286,8 @@ class HttpClient(
         return if (until > now) true to (until - now) else false to null
     }
 
-    private fun rateLimit(src: String, host: String, fallbackRps: Double) {
-        val rps = manifestRps(src).takeIf { it > 0 } ?: fallbackRps
+    private fun rateLimit(src: String, host: String, fallbackRps: Double, overrideRps: Double?) {
+        val rps = overrideRps?.takeIf { it > 0 } ?: manifestRps(src).takeIf { it > 0 } ?: fallbackRps
         if (rps <= 0) return
         val minInterval = (1000.0 / rps).toLong().coerceAtLeast(1)
         val last = hostLastAt.computeIfAbsent(host) { AtomicLong(0) }
@@ -279,6 +301,20 @@ class HttpClient(
 
     fun setRateLimit(src: String, rps: Double) {
         rateLimits[src] = rps
+    }
+
+    fun clearCache(sourceId: String? = null) {
+        synchronized(requestCache) {
+            if (sourceId == null) {
+                requestCache.clear()
+            } else {
+                val prefix = "GET $sourceId|"
+                val keys = requestCache.keys.iterator()
+                while (keys.hasNext()) {
+                    if (keys.next().startsWith(prefix)) keys.remove()
+                }
+            }
+        }
     }
 
     fun importCookies(src: String, host: String, raw: String): Int = sessions.importCookieHeader(src, host, raw)
@@ -300,8 +336,8 @@ class HttpClient(
         onProgress: (Long, Long?) -> Unit,
     ): Long {
         val target = UrlSafety.assertPublicHttpUrl(url)
-        val policy = policyStore.current
-        val conn = openConnection(URI(target)) as HttpURLConnection
+        val policy = policyStore.effectiveFor(sourceId)
+        val conn = openConnection(URI(target), policy) as HttpURLConnection
         conn.requestMethod = "GET"
         conn.connectTimeout = timeoutMs ?: policy.downloadTimeoutMs
         conn.readTimeout = timeoutMs ?: policy.downloadTimeoutMs

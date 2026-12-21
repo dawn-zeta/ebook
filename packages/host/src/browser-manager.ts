@@ -3,7 +3,7 @@ import path from 'node:path';
 import { chromium, type BrowserContext, type Page } from 'playwright-core';
 import type { SourceManifest } from '../../sdk/src/index.ts';
 import { BROWSER_CONFIG_PATH, PROFILE_DIR } from './config.ts';
-import { loadPolicy } from './policy.ts';
+import { getSourcePolicyOverride, policyForSource } from './policy.ts';
 import { SourceError } from './errors.ts';
 import { assertUrlAllowed, hostMatchesDomain, isReadHostAllowed } from './url-safety.ts';
 import {
@@ -270,10 +270,18 @@ export class BrowserManager {
     return path.join(PROFILE_DIR, sourceId.replace(/[^a-zA-Z0-9_-]/g, '_'));
   }
 
+  private proxyForSource(sourceId: string, manifestProxy?: 'default' | 'direct'): string {
+    const override = getSourcePolicyOverride(sourceId);
+    const explicitProxy = Boolean(override && Object.prototype.hasOwnProperty.call(override, 'proxy'));
+    if (manifestProxy === 'direct' && !explicitProxy) return '';
+    return policyForSource(sourceId).proxy;
+  }
+
   private async launchCandidate(
     candidate: BrowserCandidate,
     profileDir: string,
     headless: boolean,
+    proxy: string,
   ): Promise<BrowserContext> {
     const options: Parameters<typeof chromium.launchPersistentContext>[1] = {
       headless,
@@ -289,12 +297,11 @@ export class BrowserManager {
         '--disable-session-crashed-bubble',
       ],
     };
-    const proxy = loadPolicy().proxy;
     if (proxy) options.proxy = { server: proxy };
     return await chromium.launchPersistentContext(profileDir, options);
   }
 
-  private async launch(sourceId: string, headless: boolean): Promise<BrowserContext> {
+  private async launch(sourceId: string, headless: boolean, manifestProxy?: 'default' | 'direct'): Promise<BrowserContext> {
     const detection = this.getDetection();
     const candidates = detection.candidates;
     if (candidates.length === 0) {
@@ -317,6 +324,7 @@ export class BrowserManager {
     }
     const order = primary.length > 0 ? [...primary, ...secondary] : [...secondary];
     const profileDir = this.profileDirFor(sourceId);
+    const proxy = this.proxyForSource(sourceId, manifestProxy);
     await fs.promises.mkdir(profileDir, { recursive: true });
     const failuresThisRound: Array<{ candidate: BrowserCandidate; message: string }> = [];
     for (const candidate of order) {
@@ -324,7 +332,7 @@ export class BrowserManager {
       let lastError: unknown;
       for (let attempt = 0; attempt < 2; attempt++) {
         try {
-          context = await this.launchCandidate(candidate, profileDir, headless);
+          context = await this.launchCandidate(candidate, profileDir, headless, proxy);
           break;
         } catch (err) {
           lastError = err;
@@ -421,7 +429,7 @@ export class BrowserManager {
     this.ensureAvailable();
     if (this.activeVisible) await this.closeActiveVisible();
     return this.withProfileLock(manifest.id, async () => {
-      const context = await this.launch(manifest.id, false);
+      const context = await this.launch(manifest.id, false, manifest.proxy);
       const page: Page = context.pages()[0] ?? (await context.newPage());
       const active: ActiveVisible = {
         sourceId: manifest.id,
@@ -461,7 +469,7 @@ export class BrowserManager {
     this.ensureAvailable();
     if (this.activeVisible) await this.closeActiveVisible();
     return this.withProfileLock(manifest.id, async () => {
-      const context = await this.launch(manifest.id, false);
+      const context = await this.launch(manifest.id, false, manifest.proxy);
       const page: Page = context.pages()[0] ?? (await context.newPage());
       const active: ActiveVisible = {
         sourceId: manifest.id,
@@ -497,7 +505,7 @@ export class BrowserManager {
     } else {
       this.ensureAvailable();
       cookies = await this.withProfileLock(manifest.id, async () => {
-        const context = await this.launch(manifest.id, true);
+        const context = await this.launch(manifest.id, true, manifest.proxy);
         try {
           return (await context.cookies()) as BrowserCookie[];
         } finally {
@@ -509,14 +517,18 @@ export class BrowserManager {
     return cookies.filter((c) => domains.some((d) => hostMatchesDomain(c.domain.replace(/^\./, ''), d)));
   }
 
-  async runHeadless<T>(sourceId: string, fn: (context: BrowserContext, page: Page) => Promise<T>): Promise<T> {
+  async runHeadless<T>(
+    sourceId: string,
+    fn: (context: BrowserContext, page: Page) => Promise<T>,
+    manifestProxy?: 'default' | 'direct',
+  ): Promise<T> {
     const active = this.activeVisible;
     if (active && active.sourceId === sourceId) {
       throw new SourceError('UNSUPPORTED', '该源有浏览器窗口正打开（登录/阅读），请先关闭窗口再搜索');
     }
     this.ensureAvailable();
     return this.withProfileLock(sourceId, async () => {
-      const context = await this.launch(sourceId, true);
+      const context = await this.launch(sourceId, true, manifestProxy);
       try {
         const page: Page = context.pages()[0] ?? (await context.newPage());
         page.setDefaultTimeout(25000);

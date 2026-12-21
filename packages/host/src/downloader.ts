@@ -3,9 +3,11 @@ import path from 'node:path';
 import { createHash, randomUUID } from 'node:crypto';
 import type { Book } from '../../sdk/src/index.ts';
 import { DOWNLOAD_DIR } from './config.ts';
-import type { AppDb, DownloadRecord } from './db.ts';
+import type { AppDb, DownloadRecord, LibraryRecord } from './db.ts';
 import { SourceError, toSourceError } from './errors.ts';
 import type { HttpClient, SourceProfile } from './http-client.ts';
+import type { BrowserManager } from './browser-manager.ts';
+import { buildReadableDocument, type OnlineReadResult } from './online-reader.ts';
 import type { SourceRegistry } from './registry.ts';
 import { assertUrlAllowed, isReadHostAllowed } from './url-safety.ts';
 
@@ -105,15 +107,17 @@ export class Downloader {
   private db: AppDb;
   private http: HttpClient;
   private registry: SourceRegistry;
+  private browser?: BrowserManager;
   private queue: string[] = [];
   private jobs = new Map<string, DownloadJob>();
   private running = 0;
   private readonly concurrency = 2;
 
-  constructor(deps: { db: AppDb; http: HttpClient; registry: SourceRegistry }) {
+  constructor(deps: { db: AppDb; http: HttpClient; registry: SourceRegistry; browser?: BrowserManager }) {
     this.db = deps.db;
     this.http = deps.http;
     this.registry = deps.registry;
+    this.browser = deps.browser;
     const interrupted = this.db.failInterruptedDownloads('服务重启导致下载中断，请重新下载');
     if (interrupted > 0) {
       // 仅记录，不抛出
@@ -127,8 +131,8 @@ export class Downloader {
     const format = input.format.trim().toLowerCase();
     if (!format) throw new SourceError('NOT_CONFIGURED', '必须指定下载格式');
     const hasOption = book.downloads.some((d) => d.format.toLowerCase() === format);
-    const runtime = this.registry.getRuntime(book.sourceId);
-    if (!hasOption && !runtime.resolveDownload) {
+    const canResolve = await this.registry.supportsResolveDownload(book.sourceId);
+    if (!hasOption && !canResolve) {
       throw new SourceError('NOT_FOUND', `该来源没有提供 ${format} 格式的下载`);
     }
     const active = this.db
@@ -184,7 +188,7 @@ export class Downloader {
     const directUrl = parsed.toString();
     const filename = input.filename?.trim() || '';
     const sourceBookId = input.bookId?.trim().slice(0, 200) || '';
-    const useResolver = Boolean(runtime.resolveDownload) && Boolean(sourceBookId);
+    const useResolver = (await this.registry.supportsResolveDownload(sourceId)) && Boolean(sourceBookId);
     const bookId =
       useResolver
         ? sourceBookId
@@ -203,6 +207,106 @@ export class Downloader {
     });
     this.registry.rememberBook(book);
     return this.enqueue({ bookId, format });
+  }
+
+  async saveReadableContent(
+    sourceId: string,
+    page: OnlineReadResult,
+    meta: { bookId?: string; title?: string; authors?: string[] } = {},
+  ): Promise<{ download: DownloadRecord; libraryItem: LibraryRecord }> {
+    const runtime = this.registry.getRuntime(sourceId);
+    const manifest = runtime.manifest;
+    const title = (meta.title || page.title || '在线阅读内容').trim().slice(0, 200) || '在线阅读内容';
+    let authors = (meta.authors ?? []).map(String).map((a) => a.trim()).filter(Boolean);
+    if (authors.length === 0 && page.authors) {
+      authors = page.authors
+        .split(/\s*[/、;；]\s*/)
+        .map((a) => a.trim())
+        .filter(Boolean);
+    }
+    const bookId =
+      meta.bookId?.trim().slice(0, 200) ||
+      `saved_${createHash('sha1').update(`${sourceId}|${page.url}`).digest('hex').slice(0, 16)}`;
+    const html = buildReadableDocument(page);
+    const dir = path.join(DOWNLOAD_DIR, safeSegment(sourceId));
+    await fs.promises.mkdir(dir, { recursive: true });
+    let format = 'pdf';
+    let destPath = uniquePath(dir, sanitizeFilename(`${title}.pdf`, 'pdf'));
+    let saved = false;
+    if (this.browser && this.browser.availability().available) {
+      try {
+        await this.browser.runHeadless(
+          sourceId,
+          async (_context, pageHandle) => {
+            await pageHandle.setContent(html, { waitUntil: 'domcontentloaded', timeout: 15000 });
+            await pageHandle.waitForTimeout(250);
+            await pageHandle.emulateMedia({ media: 'print' });
+            await pageHandle.pdf({
+              path: destPath,
+              format: 'A4',
+              printBackground: true,
+              margin: { top: '16mm', bottom: '16mm', left: '15mm', right: '15mm' },
+            });
+          },
+          manifest.proxy,
+        );
+        const stat = await fs.promises.stat(destPath);
+        if (stat.size > 0) saved = true;
+        else await fs.promises.rm(destPath, { force: true });
+      } catch (err) {
+        await fs.promises.rm(destPath, { force: true }).catch(() => undefined);
+        this.registry.recordLog(sourceId, `生成 PDF 失败，已改存 HTML：${toSourceError(err).message}`);
+      }
+    }
+    if (!saved) {
+      format = 'html';
+      destPath = uniquePath(dir, sanitizeFilename(`${title}.html`, 'html'));
+      await fs.promises.writeFile(destPath, html, 'utf8');
+    }
+    const stat = await fs.promises.stat(destPath);
+    if (stat.size <= 0) {
+      await fs.promises.rm(destPath, { force: true }).catch(() => undefined);
+      throw new SourceError('PARSE', '保存阅读内容失败：生成的文件为空');
+    }
+    const relative = path.relative(DOWNLOAD_DIR, destPath);
+    const id = `dl_${randomUUID().slice(0, 8)}`;
+    const libraryId = `lib_${randomUUID().slice(0, 8)}`;
+    const license = manifest.license || 'external';
+    try {
+      this.db.createDownload({
+        id,
+        sourceId,
+        bookId,
+        title,
+        authors,
+        format,
+        license,
+        directUrl: page.url,
+      });
+      this.db.markDownloadRunning(id);
+      this.db.createLibrary({
+        id: libraryId,
+        sourceId,
+        bookId,
+        title,
+        authors,
+        cover: null,
+        format,
+        license,
+        filePath: relative,
+        size: stat.size,
+      });
+      this.db.markDownloadDone(id, relative, stat.size, libraryId);
+    } catch (err) {
+      this.db.markDownloadError(id, toSourceError(err).message);
+      await fs.promises.rm(destPath, { force: true }).catch(() => undefined);
+      throw err;
+    }
+    this.registry.recordLog(sourceId, `已保存在线阅读内容：《${title}》(${format.toUpperCase()}, ${stat.size} 字节)`);
+    return {
+      download: this.db.getDownload(id) as DownloadRecord,
+      libraryItem: this.db.getLibrary(libraryId) as LibraryRecord,
+    };
   }
 
   private async pump(): Promise<void> {
@@ -233,7 +337,7 @@ export class Downloader {
       if (directUrl) {
         url = directUrl;
         filenameHint = directFilename;
-      } else if (runtime.resolveDownload) {
+      } else if (runtime.resolveDownload && (await this.registry.supportsResolveDownload(book.sourceId))) {
         try {
           const resolved = await runtime.resolveDownload(book.id, format);
           if (!resolved || typeof resolved.url !== 'string' || !/^https?:\/\//i.test(resolved.url)) {
@@ -313,7 +417,8 @@ export class Downloader {
     if (record.status !== 'error') throw new SourceError('UNSUPPORTED', '只有失败的下载可以重试');
     if (record.directUrl) {
       const runtime = this.registry.getRuntime(record.sourceId);
-      const useResolver = Boolean(runtime.resolveDownload) && !record.bookId.startsWith('direct_');
+      const useResolver =
+        (await this.registry.supportsResolveDownload(record.sourceId)) && !record.bookId.startsWith('direct_');
       const book = buildDirectBook({
         bookId: record.bookId,
         sourceId: record.sourceId,
