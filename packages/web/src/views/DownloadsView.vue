@@ -79,7 +79,7 @@ onBeforeUnmount(() => {
     <div class="page-head">
       <div>
         <h1>下载任务</h1>
-        <div class="sub">仅公版与开放获取书源支持下载；下载完成后文件自动进入图书馆。任务每 1.5 秒自动刷新。</div>
+        <div class="sub">带有下载选项的图书均可下载，完成后文件自动进入图书馆。任务每 1.5 秒自动刷新。</div>
       </div>
       <button class="btn" @click="load()">刷新</button>
     </div>
@@ -92,7 +92,7 @@ onBeforeUnmount(() => {
 
     <div v-else-if="downloads.length === 0" class="card empty">
       <h3>还没有下载任务</h3>
-      <p>在「搜索」页对公版/开放获取图书点击「下载」后，任务会显示在这里。</p>
+      <p>在「搜索」页对可下载图书点击「下载」后，任务会显示在这里。</p>
       <p style="margin-top: 10px"><RouterLink class="btn btn-primary btn-sm" to="/">去搜索</RouterLink></p>
     </div>
 

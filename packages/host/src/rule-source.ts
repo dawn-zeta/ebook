@@ -208,8 +208,7 @@ function buildBook(spec: RuleSpec, rawFields: Record<string, unknown>, sourceId:
     if (/^https?:\/\//i.test(url)) onlineReadUrl = url;
   }
   const downloads: DownloadOption[] = [];
-  const downloadable = license === 'public-domain' || license === 'open-access';
-  if (downloadable && spec.downloads) {
+  if (spec.downloads) {
     for (const [format, tpl] of Object.entries(spec.downloads)) {
       const url = applyTemplate(tpl, rawFields);
       if (/^https?:\/\//i.test(url)) downloads.push({ format, url });

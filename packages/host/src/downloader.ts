@@ -8,7 +8,6 @@ import { SourceError, toSourceError } from './errors.ts';
 import type { HttpClient, SourceProfile } from './http-client.ts';
 import type { SourceRegistry } from './registry.ts';
 
-const DOWNLOADABLE_LICENSES = new Set(['public-domain', 'open-access']);
 const FORMAT_EXT: Record<string, string> = {
   epub: 'epub',
   pdf: 'pdf',
@@ -96,9 +95,6 @@ export class Downloader {
   async enqueue(input: { bookId: string; format: string }): Promise<DownloadRecord> {
     const book = this.registry.getBook(input.bookId);
     if (!book) throw new SourceError('NOT_FOUND', '未找到该图书的搜索缓存，请重新搜索后再下载');
-    if (!DOWNLOADABLE_LICENSES.has(book.license)) {
-      throw new SourceError('FORBIDDEN', '该来源不提供直接下载（仅元数据、在线阅读或受版权保护）');
-    }
     const format = input.format.trim().toLowerCase();
     if (!format) throw new SourceError('NOT_CONFIGURED', '必须指定下载格式');
     const hasOption = book.downloads.some((d) => d.format.toLowerCase() === format);
@@ -150,13 +146,19 @@ export class Downloader {
       let filenameHint = '';
       const option = book.downloads.find((d) => d.format.toLowerCase() === format);
       if (runtime.resolveDownload) {
-        const resolved = await runtime.resolveDownload(book.id, format);
-        if (!resolved || typeof resolved.url !== 'string' || !/^https?:\/\//i.test(resolved.url)) {
-          throw new SourceError('PARSE', 'resolveDownload 未返回合法的下载地址');
+        try {
+          const resolved = await runtime.resolveDownload(book.id, format);
+          if (!resolved || typeof resolved.url !== 'string' || !/^https?:\/\//i.test(resolved.url)) {
+            throw new SourceError('PARSE', 'resolveDownload 未返回合法的下载地址');
+          }
+          url = resolved.url;
+          headers = resolved.headers;
+          filenameHint = resolved.filename || '';
+        } catch (err) {
+          const se = toSourceError(err);
+          if (!(option && /未实现 resolveDownload/.test(se.message))) throw se;
+          url = option.url;
         }
-        url = resolved.url;
-        headers = resolved.headers;
-        filenameHint = resolved.filename || '';
       } else if (option) {
         url = option.url;
       } else {

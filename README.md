@@ -1,6 +1,6 @@
 # EBook · 本地图书搜索与阅读
 
-一个完全在本机运行的电子书聚合检索与阅读工具：并行检索多个**合法公开书源**（公版 / 开放获取 / 图书馆与正版阅读平台官网入口），下载公版与开放获取电子书到本地，并在内置阅读器中阅读 EPUB / PDF / TXT。
+一个完全在本机运行的电子书聚合检索与阅读工具：并行检索多个**合法公开书源**（公版 / 开放获取 / 图书馆与正版阅读平台官网入口），下载书源提供的电子书到本地，并在内置阅读器中阅读 EPUB / PDF / TXT。
 
 - 后端：Node.js 24（原生 TypeScript 运行）+ Fastify + SQLite（`node:sqlite`）
 - 前端：Vue 3 + Vite + vue-router，浅色纸感界面，中文
@@ -11,9 +11,9 @@
 本项目只聚合**合法、公开、官方**的来源，并遵守以下边界：
 
 - **不接入影子图书馆**：不包含、不提供 LibGen、Z-Library、Sci-Hub、Anna's Archive、流亡图书馆等盗版站点的任何入口、镜像、API 或解析规则。
-- **只直接下载公版 / 开放获取内容**：只有 `license` 为 `public-domain` 或 `open-access` 的图书才展示下载按钮；其余来源（`external` / `metadata-only` / `copyrighted`）只提供官网阅读或登录入口，宿主 `Downloader` 也会强制拒绝这类下载请求。
+- **不审核下载需求**：只要图书带有可用的下载选项（`downloads` 或书源实现了 `resolveDownload`），无论 `license` 是 `public-domain`、`open-access`、`metadata-only`、`external` 还是 `copyrighted`，前端都会展示下载按钮，宿主 `Downloader` 直接入队下载，不按许可字段拦截；没有直接下载选项的来源只提供官网阅读或登录入口。
 - **登录是可选能力，且只由用户本人完成**：对于需要登录的站点（如微信读书、国家哲学社会科学文献中心、各图书馆馆外访问），软件提供「打开登录窗口」在本机 Edge/Chrome 中由用户自己在官网登录，或由用户手动粘贴自己浏览器里的 Cookie / 令牌。软件**不索要、不代输**账号密码、验证码或扫码内容，不绕过登录与风控。
-- **不抓正文、不破解 DRM**：门户型书源仅在官方页面检索书目并给出官网阅读链接，在线阅读通过打开官方页面完成；不逆向私有 API、不下载受版权保护的内容。
+- **不抓正文、不破解 DRM**：门户型书源仅在官方页面检索书目并给出官网阅读链接，在线阅读通过打开官方页面完成；不逆向私有 API、不绕过登录与 DRM。
 - **登录状态仅为本地启发式判断**：例如检测到 `wr_vid` 这类关键 Cookie 就标记为「已登录」，实际权限以官网为准。
 - 遇到 429 / 403 / 人机验证页会触发冷却并提示用户，不会尝试破解验证码。
 
@@ -22,7 +22,7 @@
 | 模块 | 说明 |
 | --- | --- |
 | 聚合搜索 | 并行检索所有已启用书源，每个源限速、超时、独立冷却；展示各源状态、耗时与失败原因 |
-| 下载管理 | 队列（最多 2 并发）、进度、重试；公版/开放获取图书下载后自动入库 |
+| 下载管理 | 队列（最多 2 并发）、进度、重试；下载完成后自动入库 |
 | 我的图书馆 | 本地文件管理、保存文件、删除、阅读进度展示 |
 | 内置阅读器 | EPUB（epubjs）、PDF（pdfjs-dist）、TXT；自动保存并恢复阅读进度（CFI / 页码 / 滚动比例） |
 | 书源与登录 | 书源启停、重载、会话状态、打开登录窗口、导入 Cookie/令牌、清除会话、解除冷却、可见日志 |
@@ -352,7 +352,7 @@ export default function createSource(ctx: Ctx) {
 - `fields`：JSON 模式下为 JSONPath；HTML 模式下为 CSS 选择器（`选择器@attr` 取属性，`href`/`src` 会自动解析为绝对地址）。每个字段也支持字符串数组，按顺序取第一个非空结果。
 - 自动生成字段：`id`、`title` 必填，`authors`（数组或分号/中文分号分隔的字符串）、`cover`、`year`、`language`、`description`。
 - `templates`：`cover`（`{value}` 为 `cover` 字段原值）、`detail`、`reader`（生成 `links` 与 `onlineReadUrl`）。
-- `downloads`：仅当 `license` 为 `public-domain` / `open-access` 时生效，键为格式，值为 URL 模板。
+- `downloads`：键为格式，值为 URL 模板，生成可下载选项；不受 `license` 限制，任意许可的图书均可配置。
 
 ### 3. 门户书源（`data/portals/<id>.json`）
 
@@ -474,7 +474,7 @@ export default function createSource(ctx: Ctx) {
 | `POST /api/browser/close` | 关闭当前可见浏览器窗口 |
 | `GET /api/search?q=&page=` | 聚合搜索（`page` 1–20），返回图书、各源状态与耗时 |
 | `GET /api/downloads` | 下载任务列表 |
-| `POST /api/downloads` | 新建下载：`{ bookId, format }`（仅公版/开放获取） |
+| `POST /api/downloads` | 新建下载：`{ bookId, format }` |
 | `POST /api/downloads/:id/retry` | 重试失败的下载 |
 | `GET /api/library` | 图书馆列表（含进度） |
 | `GET /api/library/:id/file` | 获取/下载文件，支持 `Range` 206 |

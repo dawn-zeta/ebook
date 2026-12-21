@@ -93,7 +93,7 @@ onMounted(load);
 
     <div v-else-if="items.length === 0" class="card empty">
       <h3>图书馆还是空的</h3>
-      <p>到「搜索」页找一本公版或开放获取的电子书并点击下载，完成后就会出现在这里。</p>
+      <p>到「搜索」页找到可下载的电子书并点击下载，完成后就会出现在这里。</p>
       <p style="margin-top: 10px"><RouterLink class="btn btn-primary btn-sm" to="/">去搜索</RouterLink></p>
     </div>
 

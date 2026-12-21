@@ -242,10 +242,6 @@ export const SOURCE_TYPE_LABEL: Record<string, string> = {
   portal: '门户',
 };
 
-export function isDownloadableLicense(license: LicenseCode): boolean {
-  return license === 'public-domain' || license === 'open-access';
-}
-
 export function formatBytes(n: number | null | undefined): string {
   if (!n || n <= 0) return '0 B';
   const units = ['B', 'KB', 'MB', 'GB'];

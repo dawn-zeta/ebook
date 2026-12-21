@@ -4,7 +4,6 @@ import { useRoute, useRouter, RouterLink } from 'vue-router';
 import {
   api,
   errorMessage,
-  isDownloadableLicense,
   LICENSE_LABEL,
   SOURCE_TYPE_LABEL,
   type AggregateSearchResult,
@@ -235,7 +234,7 @@ onBeforeUnmount(() => {
       <div>
         <h1>搜索图书</h1>
         <div class="sub">
-          聚合公版、开放获取与国内官网/图书馆入口。仅公版与开放获取书源提供直接下载；其余仅提供官网阅读或登录入口。
+          聚合公版、开放获取与国内官网/图书馆入口。带有下载选项的图书可直接下载；其余来源提供官网阅读或登录入口。
         </div>
       </div>
     </div>
@@ -317,7 +316,7 @@ onBeforeUnmount(() => {
             <p v-if="book.licenseNote" class="small muted">{{ book.licenseNote }}</p>
 
             <div class="book-actions">
-              <template v-if="isDownloadableLicense(book.license) && book.downloads.length">
+              <template v-if="book.downloads.length">
                 <button
                   v-for="opt in book.downloads"
                   :key="opt.format"
@@ -328,12 +327,11 @@ onBeforeUnmount(() => {
                   {{ busyDownload === `${book.id}|${opt.format}` ? '提交中…' : `下载 ${(opt.label || opt.format).toUpperCase()}` }}
                 </button>
               </template>
-              <span v-else-if="book.downloads.length" class="small muted">该许可类型不提供直接下载</span>
 
               <button
                 v-if="isPortalBook(book)"
                 class="btn btn-sm"
-                :class="{ 'btn-primary': !isDownloadableLicense(book.license) }"
+                :class="{ 'btn-primary': !book.downloads.length }"
                 :disabled="busyPortal === `portal|${book.id}`"
                 @click="openPortal(book)"
               >
@@ -372,7 +370,7 @@ onBeforeUnmount(() => {
 
     <div v-else class="card empty">
       <h3>开始搜索</h3>
-      <p>输入关键词后将并行检索所有已启用的书源：公版/开放获取书源可直接下载；国内门户书源提供官网阅读与登录入口。</p>
+      <p>输入关键词后将并行检索所有已启用的书源：带有下载选项的图书可直接下载；国内门户书源提供官网阅读与登录入口。</p>
       <p class="small" style="margin-top: 8px">
         下载文件大小上限约 512 MB；门户型书源需要系统 Edge/Chrome，首次检索会稍慢。
       </p>
