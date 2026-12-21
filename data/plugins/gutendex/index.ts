@@ -46,11 +46,14 @@ function createSource(ctx: {
           if (typeof u === 'string' && /^https?:\/\//i.test(u)) downloads.push({ format, label, url: u });
         };
         add('epub', 'EPUB', 'application/epub+zip');
-        add('html', 'HTML', 'text/html');
         const txt = formats['text/plain; charset=utf-8'] || formats['text/plain'];
         if (typeof txt === 'string' && /^https?:\/\//i.test(txt)) downloads.push({ format: 'txt', label: '纯文本', url: txt });
         add('mobi', 'Kindle', 'application/x-mobipocket-ebook');
         const cover = formats['image/jpeg'];
+        const html =
+          formats['text/html'] ||
+          formats['text/html; charset=utf-8'] ||
+          `https://www.gutenberg.org/ebooks/${b.id}.html.images`;
         const authors = (b.authors || []).map((a) => String(a?.name || '').trim()).filter(Boolean);
         const book: Record<string, unknown> = {
           id: `${ctx.sourceId}:${b.id}`,
@@ -61,6 +64,7 @@ function createSource(ctx: {
           licenseNote: 'Project Gutenberg 公版电子书（版权状态因地区而异，请自行确认）',
           downloads,
           links: [{ label: 'Gutenberg 书目页', url: `https://www.gutenberg.org/ebooks/${b.id}` }],
+          onlineReadUrl: html,
           extra: { gutenbergId: b.id },
         };
         if (typeof cover === 'string' && /^https?:\/\//i.test(cover)) book.cover = cover;

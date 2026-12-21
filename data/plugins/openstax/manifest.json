@@ -1,0 +1,16 @@
+{
+  "id": "openstax",
+  "name": "OpenStax 开放教材",
+  "version": "1.0.0",
+  "type": "plugin",
+  "entry": "index.ts",
+  "description": "OpenStax（莱斯大学）开放获取大学教材，通过官网公开内容接口检索，提供官网 PDF 直接下载与在线版阅读。",
+  "homepage": "https://openstax.org/",
+  "license": "open-access",
+  "licenseNote": "OpenStax 教材以 CC BY 等开放许可发布，具体许可与使用条款以官网标注为准。",
+  "domains": ["openstax.org", "assets.openstax.org"],
+  "rateLimit": { "rps": 1 },
+  "headers": { "Accept": "application/json" },
+  "auth": { "type": "none" },
+  "timeoutMs": 15000
+}

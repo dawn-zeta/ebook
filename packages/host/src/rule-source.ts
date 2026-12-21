@@ -45,6 +45,8 @@ export interface RuleSpec {
   license: LicenseCode;
   licenseNote?: string;
   domains?: string[];
+  readDomains?: string[];
+  category?: 'book' | 'paper';
   rateLimit?: RateLimitConfig;
   headers?: Record<string, string>;
   proxy?: 'default' | 'direct';
@@ -257,6 +259,8 @@ export class RuleRuntime implements SourceRuntime {
       license: spec.license,
       licenseNote: spec.licenseNote,
       domains: [...new Set(domains)],
+      readDomains: spec.readDomains,
+      category: spec.category,
       rateLimit: spec.rateLimit,
       headers: spec.headers,
       proxy: spec.proxy,

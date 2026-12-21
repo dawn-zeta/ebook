@@ -7,6 +7,8 @@ export type LicenseCode =
 
 export type SourceType = 'plugin' | 'rule' | 'portal';
 
+export type SourceCategory = 'book' | 'paper';
+
 export interface DownloadOption {
   format: string;
   label?: string;
@@ -134,6 +136,8 @@ export interface SourceManifest {
   license: LicenseCode;
   licenseNote?: string;
   domains?: string[];
+  readDomains?: string[];
+  category?: SourceCategory;
   rateLimit?: RateLimitConfig;
   headers?: Record<string, string>;
   proxy?: 'default' | 'direct';

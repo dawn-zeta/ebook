@@ -11,14 +11,14 @@
 
 | 模块 | 说明 |
 | --- | --- |
-| 聚合搜索 | 并行检索所有已启用书源，每源限速、超时、独立冷却，展示各源状态与耗时 |
-| 下载管理 | 队列（最多 2 并发）、进度、重试，完成后自动入库 |
+| 聚合搜索 | 并行检索所有已启用书源，每源限速、超时、独立冷却，展示各源状态与耗时；结果按「图书 / 论文」分开显示，自动归类（由书源 `category` 决定，默认图书），并自动切换到有结果的分类 |
+| 下载管理 | 队列（最多 2 并发）、进度、重试，完成后自动入库；搜索结果与在线阅读页均可直接下载，在线阅读时会自动发现页面提供的 PDF / EPUB 下载链接 |
 | 我的图书馆 | 本地文件管理、保存文件、删除、阅读进度 |
 | 内置阅读器 | EPUB（epubjs）、PDF（pdfjs-dist）、TXT，自动保存并恢复进度 |
-| 应用内在线阅读 | 官网可免登录阅读的页面直接在应用内抓取、消毒并排版显示，不弹浏览器窗口；支持目录/章节链接跳转与上一页/下一页，脚本渲染页面自动改用本机无头浏览器，未检测到浏览器时保留静态抓取与「在浏览器打开原网页」兜底 |
+| 应用内在线阅读 | 官网可免登录阅读的页面直接在应用内抓取、消毒并排版显示，不弹浏览器窗口；阅读页顶部提供「下载 PDF / EPUB」按钮并显示下载进度入口，同时自动解析页面 `citation_pdf_url`、`eprints.document_url`、PDF / EPUB 链接（受书源域名限制，直链下载会持久化以便重试）；支持目录/章节链接跳转与上一页/下一页，脚本渲染页面自动改用本机无头浏览器，未检测到浏览器时保留静态抓取与「在浏览器打开原网页」兜底；书源可通过 `readDomains` 声明额外允许阅读的域名（`"*"` 允许任意公开网站，仍受 SSRF 防护），OpenAlex / DOAJ 论文可直接阅读 DOI / 出版商页面 |
 | 书源与登录 | 启停、重载、会话状态、打开登录窗口、导入 Cookie/令牌、解除冷却、日志 |
 | 浏览器支持 | 自动识别本机任意 Chromium 内核浏览器（Edge、Chrome、Chromium、360、QQ、搜狗、夸克、千问、2345、UC、傲游、猎豹、华为、联想、百度、115、Brave、Vivaldi、Opera、Yandex 等）及注册表登记的其他浏览器，支持自定义路径与启动失败自动回退；未检测到浏览器时规则/插件书源、内置阅读与静态在线阅读照常可用，门户检索、登录窗口与需要脚本渲染的页面自动跳过或给出提示 |
-| 自定义书源 | 在「书源与登录」页内直接新增、编辑、校验、测试搜索、导入/导出与删除自定义 JSON 书源（规则 / 门户），保存到 `data/custom/<id>.json` 后立即生效，无需重启 |
+| 可插拔书源 | 内置与自定义书源统一为可编辑、可替换、可删除、可导入/导出的书源：在「书源与登录」页内可直接编辑任意插件（`manifest.json` + TypeScript 入口）、规则或门户书源的完整定义，校验、测试搜索后保存立即生效；编辑内置书源会原地写回 `data/` 对应文件，新增规则/门户保存到 `data/custom/<id>.json`，新增插件保存到 `data/plugins/<id>/`；删除内置书源后可点「恢复内置书源」从随包种子找回 |
 | 请求策略 | 限速、超时、重试、缓存、UA、代理、SSRF 防护、风控冷却 |
 | 备份与恢复 | 导出/导入策略、启停状态、阅读进度与可选会话（明文或 scrypt + AES-256-GCM 加密） |
 | 检查更新 | 对照 GitHub Releases 最新版本，提供 Windows 安装包下载链接 |
@@ -28,9 +28,9 @@
 
 ### 方式一：Windows 桌面版（推荐）
 
-到 [GitHub Releases](https://github.com/dawn-zeta/ebook/releases/latest) 下载最新安装包（当前 `EBook_0.1.3_x64-setup.exe`，约 35 MB），双击安装即可，简体中文、按当前用户安装、无需管理员权限。
+到 [GitHub Releases](https://github.com/dawn-zeta/ebook/releases/latest) 下载最新安装包（当前 `EBook_0.1.6_x64-setup.exe`，约 35 MB），双击安装即可，简体中文、按当前用户安装、无需管理员权限。
 
-- 桌面端数据位置：`%LOCALAPPDATA%\com.ebook.desktop\data`（首次启动自动复制内置书源），日志在 `%LOCALAPPDATA%\com.ebook.desktop\logs\host.log`，下载的电子书在 `%USERPROFILE%\Downloads\EBook`。
+- 桌面端数据位置：`%LOCALAPPDATA%\com.ebook.desktop\data`（启动时同步随包内置书源：首次安装或升级会整体复制种子；之后按内容哈希增量更新——用户未改动过的内置文件随新版本自动更新，编辑/替换过的文件不覆盖，主动删除的书源不复活；页面顶部「恢复内置书源」可整体找回），日志在 `%LOCALAPPDATA%\com.ebook.desktop\logs\host.log`，下载的电子书在 `%USERPROFILE%\Downloads\EBook`。
 - 应用内「检查更新」页会自动查询最新版本；点击下载后由系统浏览器打开安装包链接，覆盖安装不会丢失本地配置与图书。
 - 壳优先复用 8787 端口上已运行的 EBook 宿主，否则用随包 `node.exe` 拉起宿主（端口被占用时自动选空闲端口，也可用 `EBOOK_PORT` 指定）；退出时宿主随之优雅退出。
 
@@ -63,7 +63,7 @@ npm run desktop:build   # 完整打包，产物在 packages/desktop/src-tauri/ta
 | ID | 名称 | 类型 | 许可 | 登录 | 说明 |
 | --- | --- | --- | --- | --- | --- |
 | `standard-ebooks` | Standard Ebooks | 插件 | 公版 | 无需 | 精校公版书，EPUB / AZW3 / Kobo / 高级排版直接下载，支持应用内在线阅读 |
-| `gutendex` | Project Gutenberg（Gutendex） | 插件 | 公版 | 无需 | 古登堡公开接口检索，提供官网 EPUB / HTML / TXT 下载 |
+| `gutendex` | Project Gutenberg（Gutendex） | 插件 | 公版 | 无需 | 古登堡公开接口检索，提供官网 EPUB / TXT / Kindle 下载，并支持应用内在线阅读官网 HTML 全文 |
 | `oapen` | OAPEN 开放获取图书 | 规则 | 外部/官网 | 无需 | 实验性；DSpace 7 公开接口，仅检索与官网跳转 |
 | `open-library` | Open Library | 规则 | 仅元数据 | 无需 | 实验性；元数据检索，跳转官网阅读/借阅 |
 | `weread` | 微信读书 | 门户 | 外部/官网 | 浏览器会话 | 检索官方搜索 JSON；登录后在应用内尝试打开官方阅读页，无法提取时可在浏览器中打开 |
@@ -72,23 +72,38 @@ npm run desktop:build   # 完整打包，产物在 packages/desktop/src-tauri/ta
 | `shlib` | 上海图书馆 | 门户 | 外部/官网 | 浏览器会话 | 实验性；仅提供登录窗口与官网入口 |
 | `ucdrs` | 全国图书馆参考咨询联盟 | 门户 | 外部/官网 | 浏览器会话 | 实验性；官网登录后自行检索与文献传递 |
 | `zjlib` | 浙江图书馆 | 门户 | 外部/官网 | 浏览器会话 | 实验性；官网搜索页检索与馆外访问入口 |
+| `openstax` | OpenStax 开放教材 | 插件 | 开放获取 | 无需 | 莱斯大学开放教材，官网公开接口检索，提供 PDF 直接下载与在线版阅读 |
+| `wikisource` | 维基文库（中文） | 插件 | 开放获取 | 无需 | MediaWiki 接口检索中文维基文库公版古籍与自由许可文献，支持应用内在线阅读并可通过 Wikisource 导出工具下载 EPUB |
+| `shuge` | 书格（开放古籍图书馆） | 规则 | 外部/官网 | 无需 | 免费开放的在线古籍图书馆，检索并跳转官网阅读（依赖页面结构，改版可能失效） |
+| `internet-archive` | 互联网档案馆 | 规则 | 外部/官网 | 无需 | 实验性；archive.org 公开检索接口，仅检索并跳转官网详情/阅读页 |
+| `arxiv` | arXiv 预印本 | 插件 | 开放获取 | 无需 | arXiv 官方 Atom 接口检索预印本论文，提供 PDF 下载与摘要页在线阅读 |
+| `openalex` | OpenAlex 学术文献 | 插件 | 开放获取 | 无需 | 开放学术知识图谱，检索论文/预印本/会议/章节，优先提供开放获取 PDF 与 DOI 入口 |
+| `doaj` | DOAJ 开放获取期刊 | 插件 | 开放获取 | 无需 | Directory of Open Access Journals 论文检索，识别 PDF / EPUB 全文（含 `type=printable` 等无 `.pdf` 后缀的下载地址），并支持在线阅读 DOI / 出版商页面 |
 
-海外接口（`gutendex`、`oapen`、`open-library`）在部分网络下可能超时，可在「请求策略」配置代理或暂时停用；门户书源依赖页面结构，改版可能导致失效，可在「书源与登录」查看日志。
+海外接口（`gutendex`、`openstax`、`wikisource`、`arxiv`、`openalex`、`doaj`、`oapen`、`open-library`、`internet-archive`）在部分网络下可能超时或限流，可在「请求策略」配置代理或暂时停用；门户书源依赖页面结构，改版可能导致失效，可在「书源与登录」查看日志。
 
-## 书源开发
+## 书源开发与替换
 
-书源放在 `data/` 下，启动时自动发现，修改后在「书源与登录」页点「重载」即可：
+所有书源都是 `data/` 下的独立文件，启动时自动发现；除了直接改文件后在「书源与登录」页点「重载」，也可以完全在应用内编辑、替换与热插拔（保存后立即生效，无需重启）：
 
-- `data/plugins/<id>/`：插件书源，`manifest.json` + 入口 `index.ts`（QuickJS 沙箱内运行，可通过 `ctx.http` 发起 GET/POST/HEAD 请求）。
+- `data/plugins/<id>/`：插件书源，`manifest.json` + 入口 `index.ts`（QuickJS 沙箱内以子进程运行，可通过 `ctx.http` 发起 GET/POST/HEAD 请求，`ctx.log` 输出日志）。在页面点「编辑」可分别修改 manifest 与入口代码，保存前经 esbuild 语法/打包校验，并可在临时目录中沙箱内测试搜索。
 - `data/rules/<id>.json`：JSON 规则书源（HTML 选择器或 JSON 路径抽取）。
 - `data/portals/<id>.json`：门户书源（Playwright 驱动本机 Chromium 内核浏览器检索官方页面，`webOnly` 表示仅提供官网入口；未检测到可用浏览器时该源检索自动跳过并提示）。
-- `data/custom/<id>.json`：自定义规则 / 门户书源。可在「书源与登录」页直接点「新增自定义书源」编写、校验、测试搜索并保存（也可粘贴、导入或导出 JSON）；编辑已有自定义书源时支持修改 `id` 重命名，删除会同时清理定义文件、本地会话与浏览器配置。
+- `data/custom/<id>.json`：新增的规则 / 门户书源默认保存位置。
 
-**自定义书源 JSON 要点**（页内提供三种示例可一键填入）：
+编辑与插拔规则：
 
-- 公共字段：`id`（小写字母/数字/连字符/下划线，≤48 字符，同时作为文件名）、`name`、`version`、`type`（`rule` 或 `portal`）、`license`、`domains`（声明站点域名，影响应用内在线阅读的域名校验）、`rateLimit.rps`、`auth`、`timeoutMs`。
+- 任意书源（内置或自定义）的卡片上都有「编辑」「删除」按钮：编辑内置书源会写回它当前所在的 `data/` 文件（卡片显示「存储 data/...」），修改 `id` 会同时重命名文件或插件目录；删除会移除定义文件、清理本地会话与浏览器配置目录。
+- 新增规则/门户书源保存到 `data/custom/<id>.json`；新增插件书源保存到 `data/plugins/<id>/`。
+- 编辑区支持校验、测试搜索（不落盘）、导入 JSON 文件（自动识别规则/门户定义或 `{ "type": "plugin", "manifest": ..., "code": ... }` 插件包）与导出当前定义；页内提供四种模板一键填入。
+- 桌面版随包附带一份内置书源种子，页面顶部「恢复内置书源」会用种子覆盖恢复内置文件（自定义书源不受影响）；宿主通过 `EBOOK_SEED_DIR` 获知种子目录。
+
+**自定义书源 JSON 要点**（页内提供模板可一键填入）：
+
+- 公共字段：`id`（小写字母/数字/连字符/下划线，≤48 字符，同时作为文件名）、`name`、`version`、`type`（`rule` 或 `portal`）、`license`、`domains`（声明站点域名，影响应用内在线阅读的域名校验）、`readDomains`（额外允许在线阅读/打开原网页的域名，可写 `["*"]` 允许任意公开网站）、`category`（`"book"` 图书或 `"paper"` 论文，决定搜索结果归入哪个标签页，默认图书）、`rateLimit.rps`、`auth`、`timeoutMs`。
 - 规则书源（`type: "rule"`）：`search.url`（可用 `{{keyword}}`、`{{page}}` 占位符）、`search.method`（`GET`/`POST`）、`search.mode`（`json`/`html`）、`search.list`（JSONPath 或 CSS 选择器）、`fields`（至少 `id`、`title`；JSON 模式用 JSONPath，HTML 模式用 CSS 选择器，`@href`/`@src`/`@attr` 取属性并自动补全相对地址）、`templates.{detail,reader,cover}`（用 `{字段名}` 模板生成来源页、在线阅读地址与封面）、`downloads`（格式 → 地址模板）。
 - 门户书源（`type: "portal"`）：`homepage`、`auth.type: "browser-session"`、`search.url`（`{{keyword}}`、`{{queryB64}}` 等占位符）、`waitMs`、`resultSelector`、`itemSelector`、`titleSelector`、`authorSelector`、`coverSelector`、`bookIdPattern`、`readerUrl`（`{bookId}`/`{href}`），或 `search.json`（`list`/`title`/`id`/`author`/`cover`/`url` 字段路径）。
+- 插件书源（`type: "plugin"`）：`manifest.json` 同样支持 `category` 与 `readDomains`（例如 arXiv / OpenAlex / DOAJ 设为 `"category": "paper"`，后两者用 `"readDomains": ["*"]` 以便在线阅读 DOI / 出版商页面）；`Book.onlineReadUrl` 指定默认在线阅读地址。
 
 公共接口与类型见 `packages/sdk/src/index.ts`（`BookSource`、`Book`、`AuthConfig` 等）。`Book.license` 取值：`public-domain` / `open-access` / `metadata-only` / `external` / `copyrighted`；`AuthConfig.type` 取值：`none` / `cookie` / `token` / `browser-session`。
 
@@ -99,6 +114,7 @@ npm run desktop:build   # 完整打包，产物在 packages/desktop/src-tauri/ta
 | `EBOOK_PORT` | `8787` | 宿主监听端口 |
 | `EBOOK_HOST` | `127.0.0.1` | 监听地址（建议保持本机回环） |
 | `EBOOK_DATA_DIR` | `<项目>/data` | 数据目录（书源、数据库、会话、备份等） |
+| `EBOOK_SEED_DIR` | 未设置 | 内置书源种子目录（桌面壳设为随包 `resources/seed`），供「恢复内置书源」使用 |
 | `EBOOK_DOWNLOAD_DIR` | `<项目>/downloads` | 电子书保存目录 |
 | `EBOOK_BROWSER_PATH` | 自动探测 | 优先指定 Chromium 内核浏览器可执行文件（页面内保存的自定义路径在 `data/browser.json`，同样优先于自动探测；失效时会给出警告并继续自动检测） |
 | `EBOOK_ALLOW_PRIVATE` | 未设置 | 设为 `1` 允许请求内网/回环地址（默认禁止，仅用于调试） |
@@ -114,7 +130,7 @@ npm run desktop:build   # 完整打包，产物在 packages/desktop/src-tauri/ta
 ```text
 packages/
 ├─ sdk/src/index.ts        # 书源 SDK 类型
-├─ host/src/               # Fastify 宿主：index / config / registry / custom-sources / http-client / update /
+├─ host/src/               # Fastify 宿主：index / config / registry / custom-sources / plugin-spec / http-client / update /
 │                          #   plugin-runner / rule-source / portal-source / online-reader /
 │                          #   browser-manager / browser-detect / downloader / db / policy / session-store / backup
 ├─ web/src/                # Vue 3 前端（搜索/图书馆/下载/书源/策略/备份/检查更新/阅读器）
@@ -123,7 +139,7 @@ data/                      # plugins/、rules/、portals/、custom/、ebook.sqli
 downloads/                 # 下载的电子书（按书源分目录）
 ```
 
-运行时文件（数据库、会话、profiles、状态、策略、浏览器配置、备份、自定义书源、下载）均在 `.gitignore` 中忽略；彻底重置可删除这些文件并保留 `data/{plugins,rules,portals}`。
+运行时文件（数据库、会话、profiles、状态、策略、浏览器配置、备份、自定义书源、下载以及桌面壳的内置书源同步记录 `data/.seed-manifest.json`）均在 `.gitignore` 中忽略；彻底重置可删除这些文件并保留 `data/{plugins,rules,portals}`。
 
 ## 请求策略与安全
 
@@ -137,8 +153,8 @@ downloads/                 # 下载的电子书（按书源分目录）
 ## 登录与阅读
 
 - **登录**（6 个门户书源）：可在「书源与登录」页打开可见登录窗口由本人登录后点「我已完成登录」保存会话（15 分钟自动关闭，同一时间仅一个可见窗口），或手动导入 Cookie / 令牌；「清除会话」会同时删除会话文件与浏览器配置目录。
-- **在线阅读（应用内）**：带官网阅读链接的图书（如 Standard Ebooks 在线版、OAPEN / Open Library 页面、门户书源条目）点击「在线阅读」后由宿主请求官网页面，提取正文并经白名单消毒后排版显示，不弹出浏览器窗口；正文内的站内链接、目录（如 Standard Ebooks 的 `/text` 目录）和底部「上一页 / 下一页」可直接点击继续阅读，未声明域名的外部链接会被拦截。页面依赖脚本渲染时自动回退到本机无头浏览器（任意 Chromium 内核浏览器，启动失败会自动改用下一个候选）渲染；未检测到可用浏览器时仅使用静态抓取，需要脚本渲染的页面会提示安装/配置浏览器并保留「在浏览器打开原网页」兜底；需要登录、人机验证或无法提取时给出提示，并保留「打开官网登录」「在浏览器打开原网页」入口。
-- **本地文件阅读**：内置阅读器支持 EPUB、PDF、TXT；EPUB 保存 CFI，PDF 保存页码，TXT 保存滚动比例，停止操作约 0.8 秒后自动保存并在下次打开时恢复。
+- **在线阅读（应用内）**：带官网阅读链接的图书（如 Standard Ebooks 在线版、OAPEN / Open Library 页面、门户书源条目、Gutenberg HTML 全文）点击「在线阅读」后由宿主请求官网页面，提取正文并经白名单消毒后排版显示，不弹出浏览器窗口；顶部工具栏会携带搜索结果中的下载选项，并自动发现当前页面提供的 PDF / EPUB 链接（例如出版商页面的 `citation_pdf_url`），可直接加入下载队列并在「下载」页查看进度或重试，即使正文提取失败也仍可下载文件；正文内的站内链接、目录（如 Standard Ebooks 的 `/text` 目录）和底部「上一页 / 下一页」可直接点击继续阅读，未声明域名的外部链接会被拦截。页面依赖脚本渲染时自动回退到本机无头浏览器（任意 Chromium 内核浏览器，启动失败会自动改用下一个候选）渲染；未检测到可用浏览器时仅使用静态抓取，需要脚本渲染的页面会提示安装/配置浏览器并保留「在浏览器打开原网页」兜底；需要登录、人机验证或无法提取时给出提示，并保留「打开官网登录」「在浏览器打开原网页」入口。
+- **本地文件阅读**：内置阅读器支持 EPUB、PDF、TXT；EPUB 保存 CFI，PDF 保存页码，TXT 保存滚动比例，停止操作约 0.8 秒后自动保存并在下次打开时恢复。MOBI / AZW3 等格式会在图书馆标注「需外部阅读器」，可保存文件后用外部阅读器打开。
 - **备份**：`data/backups/` 下导出明文 JSON 或 `.ebookbak`（至少 6 位密码，scrypt + AES-256-GCM），内容含策略、启停状态、阅读进度与可选会话，不含电子书文件本身。
 
 ## 核心 HTTP API
@@ -152,10 +168,14 @@ downloads/                 # 下载的电子书（按书源分目录）
 | `POST /api/system/open-external` | 调用系统浏览器打开 GitHub 发布相关链接（桌面版使用，仅允许 GitHub 域名） |
 | `GET /api/search?q=&page=` | 聚合搜索（等待全部书源完成后一次性返回） |
 | `GET /api/search/stream?q=&page=` | 流式聚合搜索（NDJSON：`start` 含全部书源 → 每个书源完成即推送一条 `source`，含状态与书目 → 最后 `done`） |
-| `POST /api/downloads` / `GET /api/downloads` / `POST /api/downloads/:id/retry` | 下载任务管理 |
+| `POST /api/downloads` / `GET /api/downloads` / `POST /api/downloads/:id/retry` | 下载任务管理；`POST` 支持 `{ bookId, format }`，也支持 `{ sourceId, format, url, title?, authors?, filename?, bookId? }` 直接下载在线阅读页发现的直链（校验书源域名并持久化直链以便重试） |
 | `GET /api/library`、`/api/library/:id/file`、`PUT /api/library/:id/progress`、`DELETE /api/library/:id` | 图书馆与阅读进度 |
 | `GET /api/sources`、`POST /api/sources/:id/(enable\|disable\|reload\|verify-session\|cookie\|token\|login\|login/complete\|login/cancel\|clear-session\|clear-cooldown\|open-reader\|online-read)` | 书源与登录会话；`online-read` 按书源会话抓取并提取官网页面正文（返回 `{ page: { title, url, html, prevUrl, nextUrl, mode, ... } }`），`open-reader` 在可见浏览器窗口打开原网页 |
-| `GET/POST /api/custom-sources`、`GET /api/custom-sources/:id`、`DELETE /api/custom-sources/:id`、`POST /api/custom-sources/(validate\|test)` | 自定义书源管理：列表、读取定义、保存（新建或按 `originalId` 更新/重命名）、删除、仅校验（`validate` 返回 `{ valid, errors, summary }`）、不带保存地测试搜索（`test` 接收 `{ definition, keyword }`） |
+| `GET /api/sources/:id/definition` | 读取任意书源（插件/规则/门户/自定义）的可编辑定义：插件返回 `{ manifest, code, entry }`，规则/门户返回 `{ definition }` |
+| `POST /api/sources/validate` / `POST /api/sources/test` | 校验书源载荷（`{ definition }` 或 `{ plugin: { manifest, code } }`；插件会做 esbuild 编译检查）与不带保存地测试搜索（附带 `keyword`，插件在临时沙箱中运行） |
+| `POST /api/sources/save`、`DELETE /api/sources/:id` | 保存/新建/重命名任意书源（`{ originalId, definition }` 或 `{ originalId, plugin: { manifest, code } }`），删除任意书源并清理会话与浏览器配置 |
+| `POST /api/sources/restore-builtin` | 从内置种子恢复内置书源（仅当 `EBOOK_SEED_DIR` 的种子存在时可用，返回 `{ restored }`） |
+| `GET/POST /api/custom-sources`、`GET /api/custom-sources/:id`、`DELETE /api/custom-sources/:id`、`POST /api/custom-sources/(validate\|test)` | 自定义书源旧版接口（保留兼容，内部委托到统一的 `/api/sources/*` 实现；自定义接口仅接受规则/门户 JSON） |
 | `GET/PUT /api/policy` | 请求策略 |
 | `GET /api/browser/status` | 浏览器检测状态（当前使用的浏览器、候选列表、警告、备注、自定义路径） |
 | `PUT /api/browser/config` | 设置自定义浏览器路径（`{ "executablePath": "C:\\...\\browser.exe" }`，空字符串清除），保存到 `data/browser.json` 并重新检测 |
@@ -169,6 +189,6 @@ downloads/                 # 下载的电子书（按书源分目录）
 - **提示未检测到可用浏览器 / 浏览器启动失败**：在「书源与登录」页顶部查看已检测到的候选与失败原因；可安装或修复任意 Chromium 内核浏览器（Edge、Chrome、360、QQ、搜狗、夸克、千问、Brave、Vivaldi 等），在页面内填写自定义浏览器路径并点「保存并检测」，或设置 `EBOOK_BROWSER_PATH` 后重启宿主；某个候选启动失败时会自动回退到下一个候选。
 - **门户源为空或提示需登录**：到「书源与登录」查看日志，点「打开登录窗口」由本人完成登录（需本机有可用浏览器）。
 - **「在线阅读」提示需要登录或无法提取**：需要登录的站点先点「打开官网登录」由本人完成登录，再回到阅读页点「刷新」；依赖特殊脚本或受保护的页面可点「在浏览器打开原网页」；未检测到浏览器时仅做静态抓取，页面依赖脚本渲染会给出提示。
-- **自定义书源保存后搜不到结果**：先在「书源与登录」页点「编辑」或「新增自定义书源」，用「测试搜索」验证选择器 / JSONPath 与字段映射（`fields.id`、`fields.title` 必填）；确认书源已启用且未处于冷却；门户书源依赖本机浏览器，首次测试较慢，未检测到浏览器时会提示跳过；与已有书源 `id` 重复会被拒绝。
+- **书源修改 / 替换后搜不到结果**：先在「书源与登录」页点对应书源的「编辑」，用「测试搜索」验证选择器 / JSONPath / 插件代码与字段映射（`fields.id`、`fields.title` 必填）；确认书源已启用且未处于冷却；门户书源依赖本机浏览器，首次测试较慢，未检测到浏览器时会提示跳过；与已有书源 `id` 重复会被拒绝（如需替换同一来源，请直接编辑该源，或先删除再新建）；插件代码语法或 manifest 有误会在保存前给出具体行列与原因；改坏了内置书源可点「恢复内置书源」找回。
 - **检查更新失败**：可能是网络不通或 GitHub API 匿名限流，可在「请求策略」配置代理后重试；桌面端安装后启动失败可查看 `%LOCALAPPDATA%\com.ebook.desktop\logs\host.log`。
 - **开发约定**：宿主与 SDK 由 Node 24 原生执行 TypeScript，相对导入需带 `.ts` 扩展名，类型导入用 `import type`，不使用 `enum`、参数属性等需转译语法。

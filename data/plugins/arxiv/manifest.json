@@ -1,0 +1,25 @@
+{
+  "id": "arxiv",
+  "name": "arXiv 预印本",
+  "version": "1.1.0",
+  "type": "plugin",
+  "entry": "index.ts",
+  "description": "arXiv 公开预印本论文库，通过官方 Atom 接口检索，提供 PDF 下载与摘要页在线阅读。",
+  "homepage": "https://arxiv.org/",
+  "license": "open-access",
+  "licenseNote": "arXiv 公开预印本可免费阅读与下载，具体许可因论文而异，以 arXiv 页面标注为准。",
+  "domains": [
+    "arxiv.org"
+  ],
+  "rateLimit": {
+    "rps": 0.5
+  },
+  "headers": {
+    "Accept": "application/atom+xml"
+  },
+  "auth": {
+    "type": "none"
+  },
+  "timeoutMs": 20000,
+  "category": "paper"
+}

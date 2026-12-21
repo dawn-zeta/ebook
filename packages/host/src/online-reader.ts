@@ -1,10 +1,10 @@
 import * as cheerio from 'cheerio';
 import type { AnyNode, Element } from 'domhandler';
-import type { SourceManifest } from '../../sdk/src/index.ts';
+import type { DownloadOption, SourceManifest } from '../../sdk/src/index.ts';
 import type { BrowserManager } from './browser-manager.ts';
 import { SourceError, toSourceError } from './errors.ts';
 import type { HttpClient, SourceProfile } from './http-client.ts';
-import { isHostInDomains } from './url-safety.ts';
+import { assertUrlAllowed, isHostInDomains, isReadHostAllowed } from './url-safety.ts';
 
 export interface OnlineReadResult {
   sourceId: string;
@@ -22,6 +22,7 @@ export interface OnlineReadResult {
   prevLabel?: string;
   nextLabel?: string;
   truncated: boolean;
+  downloads?: DownloadOption[];
   fetchedAt: number;
 }
 
@@ -398,6 +399,90 @@ function serializeNode(node: AnyNode, base: string, ctx: SerializeCtx, preserveW
   if (!ctx.truncated) pushOut(ctx, `</${tag}>`);
 }
 
+const MAX_DISCOVERED_DOWNLOADS = 4;
+
+function downloadFormatFromUrl(rawUrl: string, hint = ''): 'pdf' | 'epub' | '' {
+  let pathname = '';
+  let query = '';
+  try {
+    const u = new URL(rawUrl);
+    pathname = decodeURIComponent(u.pathname).toLowerCase();
+    query = u.search.toLowerCase();
+  } catch {
+    return '';
+  }
+  if (/\.pdf$/.test(pathname)) return 'pdf';
+  if (/\.epub$/.test(pathname)) return 'epub';
+  if (/(^|[?&])(type|format|download)=(pdf|printable)(&|$)/.test(query)) return 'pdf';
+  if (/(^|[?&])(type|format|download)=epub(&|$)/.test(query)) return 'epub';
+  const h = hint.toLowerCase();
+  if (/application\/pdf/.test(h) || /(^|[^a-z])pdf([^a-z]|$)/.test(h)) return 'pdf';
+  if (/application\/epub/.test(h) || /(^|[^a-z])epub([^a-z]|$)/.test(h)) return 'epub';
+  return '';
+}
+
+function discoverDownloads(rawHtml: string, baseUrl: string, manifest: SourceManifest): DownloadOption[] {
+  const $ = cheerio.load(rawHtml);
+  const baseHref = resolveUrl($('base[href]').attr('href'), baseUrl) || baseUrl;
+  const found: DownloadOption[] = [];
+  const seen = new Set<string>();
+  const add = (rawUrl: string | undefined, hint = ''): void => {
+    if (found.length >= MAX_DISCOVERED_DOWNLOADS) return;
+    const url = resolveUrl(rawUrl, baseHref);
+    if (!url) return;
+    const format = downloadFormatFromUrl(url, hint);
+    if (!format) return;
+    if (found.some((d) => d.format === format)) return;
+    let host = '';
+    try {
+      host = new URL(url).hostname;
+    } catch {
+      return;
+    }
+    if (!isReadHostAllowed(host, manifest)) return;
+    const key = `${format}|${url}`;
+    if (seen.has(key)) return;
+    seen.add(key);
+    found.push({ format, label: format === 'pdf' ? 'PDF' : 'EPUB', url });
+  };
+
+  for (const sel of [
+    'meta[name="citation_pdf_url"]',
+    'meta[name="eprints.document_url"]',
+    'meta[name="bepress_citation_pdf_url"]',
+    'meta[property="og:pdf"]',
+  ]) {
+    const content = $(sel).attr('content');
+    if (content) add(content, 'pdf');
+  }
+  $('link[rel="alternate"][type]').each((_, node) => {
+    const el = node as Element;
+    const type = (el.attribs?.type || '').toLowerCase();
+    if (/pdf|epub/.test(type)) add(el.attribs?.href, type);
+  });
+  $('a[href]').each((_, node) => {
+    if (found.length >= MAX_DISCOVERED_DOWNLOADS) return false;
+    const el = node as Element;
+    const href = el.attribs?.href || '';
+    if (!href || href.startsWith('#')) return;
+    const url = resolveUrl(href, baseHref);
+    if (!url) return;
+    const text = collapse($(el).text());
+    const extFormat = downloadFormatFromUrl(url);
+    if (extFormat) {
+      add(url, extFormat);
+      return;
+    }
+    const textFormat = /(^|[^a-z])pdf([^a-z]|$)/i.test(text)
+      ? 'pdf'
+      : /(^|[^a-z])epub([^a-z]|$)/i.test(text)
+        ? 'epub'
+        : '';
+    if (textFormat && /(download|fulltext|full-text|\/pdf\/|content)/i.test(url)) add(url, textFormat);
+  });
+  return found;
+}
+
 function cleanupHtml(html: string): string {
   let out = html;
   const emptyRe = /<(p|div|span|li|ul|ol|figure|figcaption|blockquote|section|header|footer|nav|main|article|h[1-6])>\s*<\/\1>/g;
@@ -573,6 +658,7 @@ function toResult(
   finalUrl: string,
   ex: Extracted,
   mode: 'static' | 'rendered',
+  downloads: DownloadOption[] = [],
 ): OnlineReadResult {
   let site = '';
   try {
@@ -598,6 +684,7 @@ function toResult(
   if (ex.nextUrl) result.nextUrl = ex.nextUrl;
   if (ex.prevLabel) result.prevLabel = ex.prevLabel;
   if (ex.nextLabel) result.nextLabel = ex.nextLabel;
+  if (downloads.length > 0) result.downloads = downloads;
   return result;
 }
 
@@ -608,14 +695,17 @@ async function renderPage(
 ): Promise<{ html: string; finalUrl: string }> {
   try {
     return await browser.runHeadless(manifest.id, async (_context, page) => {
-      await page.goto(href, { waitUntil: 'domcontentloaded', timeout: 25000 });
+      const safe = await assertUrlAllowed(href);
+      await page.goto(safe.href, { waitUntil: 'domcontentloaded', timeout: 25000 });
       await page.waitForTimeout(1400);
       try {
         await page.waitForLoadState('networkidle', { timeout: 3500 });
       } catch {
         // 慢站点不等待网络完全空闲
       }
-      return { html: await page.content(), finalUrl: page.url() };
+      const finalUrl = page.url();
+      await assertUrlAllowed(finalUrl);
+      return { html: await page.content(), finalUrl };
     });
   } catch (err) {
     const se = toSourceError(err);
@@ -641,8 +731,8 @@ export async function readOnlinePage(
   if (targetUrl.protocol !== 'http:' && targetUrl.protocol !== 'https:') {
     throw new SourceError('URL_BLOCKED', '阅读地址只允许 http/https 协议');
   }
-  const domains = manifest.domains ?? [];
-  if (domains.length > 0 && !isHostInDomains(targetUrl.hostname, domains)) {
+  const domains = [...(manifest.domains ?? []), ...(manifest.readDomains ?? [])];
+  if (domains.length > 0 && !isReadHostAllowed(targetUrl.hostname, manifest)) {
     throw new SourceError('URL_BLOCKED', '阅读地址不属于该书源声明的站点域名');
   }
   const href = targetUrl.href;
@@ -667,7 +757,8 @@ export async function readOnlinePage(
     const finalUrl = res.url || href;
     if (/text\/html|application\/xhtml/.test(ct) || /^\s*<(!doctype|html)/i.test(res.body.slice(0, 200))) {
       const ex = extractReadable(res.body, finalUrl, finalUrl);
-      staticSource = { extract: ex, result: toResult(manifest, href, finalUrl, ex, 'static') };
+      const downloads = discoverDownloads(res.body, finalUrl, manifest);
+      staticSource = { extract: ex, result: toResult(manifest, href, finalUrl, ex, 'static', downloads) };
     } else if (/text\/plain/.test(ct)) {
       const ex = extractPlainText(res.body);
       staticSource = { extract: ex, result: toResult(manifest, href, finalUrl, ex, 'static') };
@@ -698,7 +789,8 @@ export async function readOnlinePage(
         throw new SourceError('LOGIN_REQUIRED', '页面要求登录后才能阅读，请先打开官网登录');
       }
       if (isUsable(ex)) {
-        return toResult(manifest, href, rendered.finalUrl, ex, 'rendered');
+        const downloads = discoverDownloads(rendered.html, rendered.finalUrl, manifest);
+        return toResult(manifest, href, rendered.finalUrl, ex, 'rendered', downloads);
       }
       if (staticSource && staticUsable) return staticSource.result;
       throw new SourceError('PARSE', '未能从该页面提取到可读正文：页面可能需要登录、依赖脚本渲染，或结构无法识别');

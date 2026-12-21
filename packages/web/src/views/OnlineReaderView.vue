@@ -1,7 +1,15 @@
 <script setup lang="ts">
 import { computed, onBeforeUnmount, ref, watch } from 'vue';
 import { useRoute, useRouter } from 'vue-router';
-import { api, ApiError, errorMessage, type BrowserAvailability, type OnlineReadPage, type SourceStatus } from '../api';
+import {
+  api,
+  ApiError,
+  errorMessage,
+  type BrowserAvailability,
+  type DownloadOption,
+  type OnlineReadPage,
+  type SourceStatus,
+} from '../api';
 
 const route = useRoute();
 const router = useRouter();
@@ -16,6 +24,9 @@ const busyExternal = ref(false);
 const busyLogin = ref(false);
 const feedback = ref('');
 const browserError = ref('');
+const busyDownload = ref('');
+const downloadFeedback = ref('');
+const downloadError = ref('');
 let runSeq = 0;
 let loadedSourceId = '';
 
@@ -28,6 +39,76 @@ const sourceId = computed(() => queryString('source'));
 const targetUrl = computed(() => queryString('url'));
 const bookTitle = computed(() => queryString('title'));
 const bookAuthors = computed(() => queryString('authors'));
+const routeBookId = computed(() => queryString('book'));
+const routeDownloads = computed<DownloadOption[]>(() => {
+  const raw = queryString('dl');
+  if (!raw) return [];
+  try {
+    const parsed = JSON.parse(raw) as unknown;
+    if (!Array.isArray(parsed)) return [];
+    const list: DownloadOption[] = [];
+    for (const item of parsed) {
+      if (!item || typeof item !== 'object') continue;
+      const obj = item as Record<string, unknown>;
+      const format = typeof obj.format === 'string' ? obj.format.trim() : '';
+      const url = typeof obj.url === 'string' ? obj.url.trim() : '';
+      if (!format || !/^https?:\/\//i.test(url)) continue;
+      const opt: DownloadOption = { format, url };
+      if (typeof obj.label === 'string' && obj.label.trim()) opt.label = obj.label.trim();
+      list.push(opt);
+    }
+    return list;
+  } catch {
+    return [];
+  }
+});
+
+const downloads = computed<DownloadOption[]>(() => {
+  const list: DownloadOption[] = [];
+  const seen = new Set<string>();
+  for (const opt of [...routeDownloads.value, ...(page.value?.downloads ?? [])]) {
+    const format = opt.format.trim().toLowerCase();
+    if (!format || !/^https?:\/\//i.test(opt.url) || seen.has(format)) continue;
+    seen.add(format);
+    list.push(opt);
+  }
+  return list;
+});
+
+const downloadTitle = computed(() => page.value?.title || bookTitle.value || '未命名文档');
+const downloadAuthors = computed(() => {
+  if (bookAuthors.value) {
+    return bookAuthors.value.split(/\s*[/、;；]\s*/).map((s) => s.trim()).filter(Boolean);
+  }
+  const authors = page.value?.authors;
+  return authors ? authors.split(/\s*[/、;；]\s*/).map((s) => s.trim()).filter(Boolean) : [];
+});
+
+async function downloadOption(opt: DownloadOption) {
+  const format = opt.format.trim().toLowerCase();
+  busyDownload.value = format;
+  downloadFeedback.value = '';
+  downloadError.value = '';
+  try {
+    const body: Record<string, unknown> = {
+      format: opt.format,
+      url: opt.url,
+      sourceId: sourceId.value,
+      title: downloadTitle.value,
+      authors: downloadAuthors.value,
+    };
+    if (routeBookId.value) body.bookId = routeBookId.value;
+    const data = await api<{ download: { id: string; format: string } }>('/api/downloads', {
+      method: 'POST',
+      body,
+    });
+    downloadFeedback.value = `已加入下载队列（${opt.format.toUpperCase()}，任务 ${data.download.id}）`;
+  } catch (err) {
+    downloadError.value = `下载失败：${errorMessage(err)}`;
+  } finally {
+    busyDownload.value = '';
+  }
+}
 
 const displayTitle = computed(() => page.value?.title || bookTitle.value || '在线阅读');
 const displayAuthors = computed(() => bookAuthors.value || page.value?.authors || '');
@@ -78,6 +159,8 @@ async function load(refresh: boolean) {
   errorCode.value = '';
   feedback.value = '';
   browserError.value = '';
+  downloadFeedback.value = '';
+  downloadError.value = '';
   page.value = null;
   if (src !== loadedSourceId) {
     loadedSourceId = src;
@@ -117,6 +200,9 @@ function navigateTo(url: string) {
   const query: Record<string, string> = { source: sourceId.value, url };
   if (bookTitle.value) query.title = bookTitle.value;
   if (bookAuthors.value) query.authors = bookAuthors.value;
+  if (routeBookId.value) query.book = routeBookId.value;
+  const dl = queryString('dl');
+  if (dl) query.dl = dl;
   void router.push({ path: '/online-read', query });
 }
 
@@ -200,6 +286,16 @@ onBeforeUnmount(() => {
       </div>
       <div class="online-actions">
         <span v-if="displaySourceName" class="badge badge-info">{{ displaySourceName }}</span>
+        <button
+          v-for="opt in downloads"
+          :key="opt.format"
+          class="btn btn-sm btn-primary"
+          :disabled="busyDownload === opt.format.toLowerCase()"
+          :title="opt.url"
+          @click="downloadOption(opt)"
+        >
+          {{ busyDownload === opt.format.toLowerCase() ? '提交中…' : `下载 ${(opt.label || opt.format).toUpperCase()}` }}
+        </button>
         <button class="btn btn-sm" :disabled="loading" @click="reload">刷新</button>
         <button class="btn btn-sm" :disabled="busyExternal || !targetUrl" :title="page?.url || targetUrl" @click="openInBrowser">
           {{ busyExternal ? '打开中…' : '在浏览器打开原网页' }}
@@ -207,6 +303,11 @@ onBeforeUnmount(() => {
       </div>
     </div>
 
+    <div v-if="downloadFeedback" class="ok-box small online-banner">
+      {{ downloadFeedback }}
+      <RouterLink to="/downloads" class="download-link">查看下载进度 →</RouterLink>
+    </div>
+    <div v-if="downloadError" class="error-box small online-banner">{{ downloadError }}</div>
     <div v-if="feedback" class="info-box small online-banner">{{ feedback }}</div>
     <div v-if="browserError" class="error-box small online-banner">{{ browserError }}</div>
 
@@ -224,6 +325,9 @@ onBeforeUnmount(() => {
       <div class="online-error-title">无法在应用内显示此页面</div>
       <div>{{ error }}</div>
       <div class="small muted online-error-hint">{{ errorHint }}</div>
+      <div v-if="downloads.length" class="small muted online-error-hint">
+        该书提供了可直接下载的文件，请使用上方的「下载」按钮保存到本地阅读。
+      </div>
       <div class="online-error-actions">
         <button class="btn btn-sm btn-primary" @click="reload">重试</button>
         <button v-if="showLoginAction" class="btn btn-sm" :disabled="busyLogin" @click="openLogin">
@@ -312,6 +416,20 @@ onBeforeUnmount(() => {
 
 .online-banner {
   margin: 0;
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+}
+
+.download-link {
+  color: var(--accent-dark, #235c4a);
+  font-weight: 600;
+  text-decoration: none;
+}
+
+.download-link:hover {
+  text-decoration: underline;
 }
 
 .online-loading {

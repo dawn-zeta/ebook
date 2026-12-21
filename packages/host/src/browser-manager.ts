@@ -5,7 +5,7 @@ import type { SourceManifest } from '../../sdk/src/index.ts';
 import { BROWSER_CONFIG_PATH, PROFILE_DIR } from './config.ts';
 import { loadPolicy } from './policy.ts';
 import { SourceError } from './errors.ts';
-import { hostMatchesDomain, isHostInDomains } from './url-safety.ts';
+import { assertUrlAllowed, hostMatchesDomain, isReadHostAllowed } from './url-safety.ts';
 import {
   detectBrowserCandidates,
   resolveBrowserExecutable,
@@ -451,13 +451,13 @@ export class BrowserManager {
 
   async openReader(manifest: SourceManifest, rawUrl: string): Promise<{ opened: boolean; message: string }> {
     const url = new URL(rawUrl);
-    const domains = manifest.domains ?? [];
-    if (domains.length > 0 && !isHostInDomains(url.hostname, domains)) {
+    if (!isReadHostAllowed(url.hostname, manifest)) {
       throw new SourceError('URL_BLOCKED', '阅读地址不属于该书源声明的站点域名');
     }
     if (url.protocol !== 'http:' && url.protocol !== 'https:') {
       throw new SourceError('URL_BLOCKED', '阅读地址只允许 http/https');
     }
+    await assertUrlAllowed(url.href);
     this.ensureAvailable();
     if (this.activeVisible) await this.closeActiveVisible();
     return this.withProfileLock(manifest.id, async () => {

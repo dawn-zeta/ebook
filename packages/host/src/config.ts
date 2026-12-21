@@ -32,6 +32,7 @@ export const PLUGIN_DIR = path.join(DATA_DIR, 'plugins');
 export const RULE_DIR = path.join(DATA_DIR, 'rules');
 export const PORTAL_DIR = path.join(DATA_DIR, 'portals');
 export const CUSTOM_DIR = path.join(DATA_DIR, 'custom');
+export const SEED_DIR = process.env.EBOOK_SEED_DIR ? path.resolve(process.env.EBOOK_SEED_DIR) : '';
 export const SESSION_DIR = path.join(DATA_DIR, 'sessions');
 export const PROFILE_DIR = path.join(DATA_DIR, 'profiles');
 export const BACKUP_DIR = path.join(DATA_DIR, 'backups');

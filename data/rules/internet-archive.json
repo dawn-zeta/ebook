@@ -1,0 +1,34 @@
+{
+  "id": "internet-archive",
+  "name": "互联网档案馆（Internet Archive）",
+  "version": "1.0.0",
+  "type": "rule",
+  "description": "Internet Archive 公开高级检索接口，检索其馆藏文本（公版与可借阅图书、杂志、报纸等），提供官网详情与阅读入口。",
+  "homepage": "https://archive.org/",
+  "license": "external",
+  "licenseNote": "馆藏包含公版、开放获取与需借阅的版权图书，具体版权与使用条款以 archive.org 页面为准；本规则仅提供检索与官网入口。",
+  "domains": ["archive.org"],
+  "rateLimit": { "rps": 0.5 },
+  "headers": { "Accept": "application/json" },
+  "auth": { "type": "none" },
+  "experimental": true,
+  "timeoutMs": 15000,
+  "search": {
+    "url": "https://archive.org/advancedsearch.php?q=mediatype%3Atexts%20AND%20({{keyword}})&fl%5B%5D=identifier&fl%5B%5D=title&fl%5B%5D=creator&fl%5B%5D=year&fl%5B%5D=language&rows=20&page={{page}}&output=json&sort%5B%5D=downloads+desc",
+    "mode": "json",
+    "list": "$.response.docs[*]",
+    "total": "$.response.numFound",
+    "pageSize": 20
+  },
+  "fields": {
+    "id": "$.identifier",
+    "title": "$.title",
+    "authors": "$.creator",
+    "year": "$.year",
+    "language": "$.language"
+  },
+  "templates": {
+    "detail": "https://archive.org/details/{id}",
+    "reader": "https://archive.org/details/{id}"
+  }
+}

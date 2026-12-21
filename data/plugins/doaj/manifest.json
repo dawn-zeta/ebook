@@ -1,0 +1,28 @@
+{
+  "id": "doaj",
+  "name": "DOAJ 开放获取期刊",
+  "version": "1.2.0",
+  "type": "plugin",
+  "entry": "index.ts",
+  "description": "Directory of Open Access Journals 开放获取期刊论文检索，提供摘要、作者、期刊信息与全文/PDF 链接。",
+  "homepage": "https://doaj.org/",
+  "license": "open-access",
+  "licenseNote": "DOAJ 收录的开放获取期刊论文，具体许可（多为 CC 协议）以论文页面标注为准。",
+  "domains": [
+    "doaj.org"
+  ],
+  "rateLimit": {
+    "rps": 1
+  },
+  "headers": {
+    "Accept": "application/json"
+  },
+  "auth": {
+    "type": "none"
+  },
+  "timeoutMs": 15000,
+  "category": "paper",
+  "readDomains": [
+    "*"
+  ]
+}

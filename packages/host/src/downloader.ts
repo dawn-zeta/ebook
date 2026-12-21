@@ -1,12 +1,13 @@
 import fs from 'node:fs';
 import path from 'node:path';
-import { randomUUID } from 'node:crypto';
+import { createHash, randomUUID } from 'node:crypto';
 import type { Book } from '../../sdk/src/index.ts';
 import { DOWNLOAD_DIR } from './config.ts';
 import type { AppDb, DownloadRecord } from './db.ts';
 import { SourceError, toSourceError } from './errors.ts';
 import type { HttpClient, SourceProfile } from './http-client.ts';
 import type { SourceRegistry } from './registry.ts';
+import { assertUrlAllowed, isReadHostAllowed } from './url-safety.ts';
 
 const FORMAT_EXT: Record<string, string> = {
   epub: 'epub',
@@ -32,6 +33,34 @@ interface DownloadJob {
   id: string;
   book: Book;
   format: string;
+}
+
+function buildDirectBook(input: {
+  bookId: string;
+  sourceId: string;
+  format: string;
+  url: string;
+  title: string;
+  authors: string[];
+  filename?: string;
+  direct?: boolean;
+}): Book {
+  const label = input.format === 'pdf' ? 'PDF' : input.format === 'epub' ? 'EPUB' : input.format.toUpperCase();
+  const extra: Record<string, unknown> = {};
+  if (input.direct !== false) {
+    extra.directUrl = input.url;
+    if (input.filename) extra.directFilename = input.filename;
+  }
+  return {
+    id: input.bookId,
+    sourceId: input.sourceId,
+    title: input.title,
+    authors: input.authors,
+    license: 'open-access',
+    downloads: [{ format: input.format, label, url: input.url }],
+    links: [],
+    ...(Object.keys(extra).length > 0 ? { extra } : {}),
+  };
 }
 
 function safeSegment(input: string): string {
@@ -107,6 +136,7 @@ export class Downloader {
       .find((d) => d.bookId === book.id && d.format === format && (d.status === 'queued' || d.status === 'running'));
     if (active) return active;
     const id = `dl_${randomUUID().slice(0, 8)}`;
+    const directUrl = typeof book.extra?.directUrl === 'string' ? book.extra.directUrl : null;
     const record = this.db.createDownload({
       id,
       sourceId: book.sourceId,
@@ -115,11 +145,64 @@ export class Downloader {
       authors: book.authors,
       format,
       license: book.license,
+      directUrl,
     });
     this.jobs.set(id, { id, book, format });
     this.queue.push(id);
     void this.pump();
     return record;
+  }
+
+  async enqueueDirect(input: {
+    bookId?: string;
+    sourceId: string;
+    format: string;
+    url: string;
+    title?: string;
+    authors?: string[];
+    filename?: string;
+  }): Promise<DownloadRecord> {
+    const sourceId = input.sourceId.trim();
+    if (!sourceId) throw new SourceError('NOT_CONFIGURED', '必须指定下载来源');
+    const runtime = this.registry.getRuntime(sourceId);
+    const manifest = runtime.manifest;
+    const format = input.format.trim().toLowerCase();
+    if (!format) throw new SourceError('NOT_CONFIGURED', '必须指定下载格式');
+    if (format === 'html' || format === 'htm') {
+      throw new SourceError('UNSUPPORTED', '该链接是网页格式，请直接在线阅读或保存原网页');
+    }
+    if (!FORMAT_EXT[format]) throw new SourceError('UNSUPPORTED', `暂不支持直接下载 ${format} 格式`);
+    let parsed: URL;
+    try {
+      parsed = await assertUrlAllowed(input.url.trim());
+    } catch (err) {
+      throw toSourceError(err);
+    }
+    if (!isReadHostAllowed(parsed.hostname, manifest)) {
+      throw new SourceError('FORBIDDEN', '下载地址不属于该书源声明的站点域名，已阻止下载');
+    }
+    const directUrl = parsed.toString();
+    const filename = input.filename?.trim() || '';
+    const sourceBookId = input.bookId?.trim().slice(0, 200) || '';
+    const useResolver = Boolean(runtime.resolveDownload) && Boolean(sourceBookId);
+    const bookId =
+      useResolver
+        ? sourceBookId
+        : `direct_${createHash('sha1').update(`${sourceId}|${format}|${directUrl}`).digest('hex').slice(0, 16)}`;
+    const title = input.title?.trim() || (filename ? path.basename(filename) : '') || '未命名文档';
+    const authors = (input.authors ?? []).map(String).map((a) => a.trim()).filter(Boolean);
+    const book = buildDirectBook({
+      bookId,
+      sourceId,
+      format,
+      url: directUrl,
+      title,
+      authors,
+      filename,
+      direct: !useResolver,
+    });
+    this.registry.rememberBook(book);
+    return this.enqueue({ bookId, format });
   }
 
   private async pump(): Promise<void> {
@@ -145,7 +228,12 @@ export class Downloader {
       let headers: Record<string, string> | undefined;
       let filenameHint = '';
       const option = book.downloads.find((d) => d.format.toLowerCase() === format);
-      if (runtime.resolveDownload) {
+      const directUrl = typeof book.extra?.directUrl === 'string' ? book.extra.directUrl : '';
+      const directFilename = typeof book.extra?.directFilename === 'string' ? book.extra.directFilename : '';
+      if (directUrl) {
+        url = directUrl;
+        filenameHint = directFilename;
+      } else if (runtime.resolveDownload) {
         try {
           const resolved = await runtime.resolveDownload(book.id, format);
           if (!resolved || typeof resolved.url !== 'string' || !/^https?:\/\//i.test(resolved.url)) {
@@ -223,6 +311,21 @@ export class Downloader {
     const record = this.db.getDownload(downloadId);
     if (!record) throw new SourceError('NOT_FOUND', '未找到下载记录');
     if (record.status !== 'error') throw new SourceError('UNSUPPORTED', '只有失败的下载可以重试');
+    if (record.directUrl) {
+      const runtime = this.registry.getRuntime(record.sourceId);
+      const useResolver = Boolean(runtime.resolveDownload) && !record.bookId.startsWith('direct_');
+      const book = buildDirectBook({
+        bookId: record.bookId,
+        sourceId: record.sourceId,
+        format: record.format,
+        url: record.directUrl,
+        title: record.title,
+        authors: record.authors,
+        direct: !useResolver,
+      });
+      this.registry.rememberBook(book);
+      return this.enqueue({ bookId: record.bookId, format: record.format });
+    }
     return this.enqueue({ bookId: record.bookId, format: record.format });
   }
 }

@@ -32,6 +32,7 @@ struct Layout {
     web_dir: Option<PathBuf>,
     data_dir: Option<PathBuf>,
     download_dir: Option<PathBuf>,
+    seed_dir: Option<PathBuf>,
     log_path: PathBuf,
 }
 
@@ -55,17 +56,125 @@ fn simplify_path(path: PathBuf) -> PathBuf {
 }
 
 #[cfg(not(debug_assertions))]
-fn copy_dir_all(src: &Path, dst: &Path) -> std::io::Result<()> {
-    fs::create_dir_all(dst)?;
-    for entry in fs::read_dir(src)? {
+fn collect_rel_files(root: &Path, base: &Path, out: &mut Vec<PathBuf>) -> std::io::Result<()> {
+    for entry in fs::read_dir(root)? {
         let entry = entry?;
         let ty = entry.file_type()?;
-        let to = dst.join(entry.file_name());
+        let path = entry.path();
         if ty.is_dir() {
-            copy_dir_all(&entry.path(), &to)?;
+            collect_rel_files(&path, base, out)?;
         } else if ty.is_file() {
-            fs::copy(entry.path(), &to)?;
+            if let Ok(rel) = path.strip_prefix(base) {
+                out.push(rel.to_path_buf());
+            }
         }
+    }
+    Ok(())
+}
+
+#[cfg(not(debug_assertions))]
+fn fnv1a64(bytes: &[u8]) -> u64 {
+    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+    for b in bytes {
+        hash ^= *b as u64;
+        hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    hash
+}
+
+#[cfg(not(debug_assertions))]
+fn hash_file(path: &Path) -> Option<String> {
+    fs::read(path).ok().map(|bytes| format!("{:016x}", fnv1a64(&bytes)))
+}
+
+// 同步内置书源种子：
+// - 首次同步（新安装或从旧版升级）整体复制种子，保证内置书源更新到位；
+// - 之后记录每个种子文件上次同步时的内容哈希：用户未改动过的文件随新版本种子自动更新，
+//   用户编辑/替换过的文件不覆盖，用户主动删除的书源也不复活（可在应用内「恢复内置书源」找回）。
+#[cfg(not(debug_assertions))]
+fn seed_missing_files(seed_root: &Path, data_dir: &Path) -> std::io::Result<()> {
+    use std::collections::BTreeMap;
+
+    let manifest_path = data_dir.join(".seed-manifest.json");
+    let first_sync = !manifest_path.exists();
+    let mut seeded: BTreeMap<String, String> = match fs::read(&manifest_path) {
+        Ok(bytes) => match serde_json::from_slice::<serde_json::Value>(&bytes) {
+            Ok(serde_json::Value::Object(map)) => map
+                .into_iter()
+                .filter_map(|(k, v)| v.as_str().map(|s| (k, s.to_string())))
+                .collect(),
+            Ok(serde_json::Value::Array(arr)) => arr
+                .into_iter()
+                .filter_map(|v| v.as_str().map(|s| (s.to_string(), String::new())))
+                .collect(),
+            _ => BTreeMap::new(),
+        },
+        Err(_) => BTreeMap::new(),
+    };
+
+    for sub in ["plugins", "rules", "portals"] {
+        let seed = seed_root.join(sub);
+        if !seed.is_dir() {
+            continue;
+        }
+        let mut files = Vec::new();
+        collect_rel_files(&seed, &seed, &mut files)?;
+        files.sort();
+        for rel in files {
+            let key = format!("{}/{}", sub, rel.to_string_lossy().replace('\\', "/"));
+            let seed_file = seed.join(&rel);
+            let Some(seed_hash) = hash_file(&seed_file) else {
+                continue;
+            };
+            let target = data_dir.join(sub).join(&rel);
+            let target_hash = hash_file(&target);
+
+            if first_sync {
+                if target_hash.as_deref() != Some(seed_hash.as_str()) {
+                    if let Some(parent) = target.parent() {
+                        fs::create_dir_all(parent)?;
+                    }
+                    fs::copy(&seed_file, &target)?;
+                }
+                seeded.insert(key, seed_hash);
+                continue;
+            }
+
+            match seeded.get(&key).cloned() {
+                None => {
+                    if target_hash.is_none() {
+                        if let Some(parent) = target.parent() {
+                            fs::create_dir_all(parent)?;
+                        }
+                        fs::copy(&seed_file, &target)?;
+                    }
+                    seeded.insert(key, seed_hash);
+                }
+                Some(stored) => {
+                    let Some(current_target_hash) = target_hash else {
+                        // 用户主动删除了这个内置书源，不自动复活
+                        continue;
+                    };
+                    if current_target_hash == seed_hash {
+                        if stored != seed_hash {
+                            seeded.insert(key, seed_hash);
+                        }
+                    } else if !stored.is_empty() && current_target_hash == stored {
+                        // 用户未改动过该文件，且新版本种子有更新
+                        if let Some(parent) = target.parent() {
+                            fs::create_dir_all(parent)?;
+                        }
+                        fs::copy(&seed_file, &target)?;
+                        seeded.insert(key, seed_hash);
+                    }
+                    // 否则用户编辑/替换过该文件，保留用户版本
+                }
+            }
+        }
+    }
+
+    if let Ok(text) = serde_json::to_string_pretty(&seeded) {
+        let _ = fs::write(&manifest_path, text);
     }
     Ok(())
 }
@@ -105,6 +214,7 @@ fn prepare_layout(_app: &tauri::App) -> Result<Layout, String> {
         web_dir: None,
         data_dir: None,
         download_dir: None,
+        seed_dir: None,
         log_path: data_dir.join("ebook-desktop.log"),
     })
 }
@@ -134,13 +244,7 @@ fn prepare_layout(app: &tauri::App) -> Result<Layout, String> {
     fs::create_dir_all(&log_dir).map_err(|e| format!("创建日志目录失败：{e}"))?;
 
     let seed_dir = res_root.join("seed");
-    for sub in ["plugins", "rules", "portals"] {
-        let target = data_dir.join(sub);
-        let seed = seed_dir.join(sub);
-        if !target.exists() && seed.is_dir() {
-            copy_dir_all(&seed, &target).map_err(|e| format!("初始化内置书源失败：{e}"))?;
-        }
-    }
+    seed_missing_files(&seed_dir, &data_dir).map_err(|e| format!("初始化内置书源失败：{e}"))?;
 
     let download_dir = simplify_path(
         app.path()
@@ -162,6 +266,7 @@ fn prepare_layout(app: &tauri::App) -> Result<Layout, String> {
         web_dir: Some(res_root.join("web")),
         data_dir: Some(data_dir),
         download_dir: Some(download_dir),
+        seed_dir: Some(seed_dir),
         log_path: log_dir.join("host.log"),
     })
 }
@@ -264,6 +369,9 @@ fn spawn_host(layout: &Layout, port: u16, state: &HostState) -> Result<String, S
     }
     if let Some(download) = &layout.download_dir {
         cmd.env("EBOOK_DOWNLOAD_DIR", download);
+    }
+    if let Some(seed) = &layout.seed_dir {
+        cmd.env("EBOOK_SEED_DIR", seed);
     }
     #[cfg(windows)]
     {

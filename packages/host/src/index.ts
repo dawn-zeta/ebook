@@ -191,7 +191,36 @@ async function main(): Promise<void> {
     sources: registry.list(),
     browser: browser.availability(),
     activeWindow: registry.activeWindow(),
+    seedAvailable: registry.seedAvailable(),
   }));
+
+  app.get('/api/sources/:id/definition', async (request) => {
+    const { id } = request.params as { id: string };
+    return { source: registry.getSourceDefinition(id) };
+  });
+
+  app.post('/api/sources/validate', async (request) => {
+    const body = bodyAs<{ definition?: unknown; plugin?: { manifest?: unknown; code?: unknown } }>(request);
+    return registry.validateSourcePayload({ definition: body.definition, plugin: body.plugin });
+  });
+
+  app.post('/api/sources/test', async (request) => {
+    const body = bodyAs<{ definition?: unknown; plugin?: { manifest?: unknown; code?: unknown }; keyword?: string }>(request);
+    return registry.testSource({ definition: body.definition, plugin: body.plugin }, String(body.keyword ?? ''));
+  });
+
+  app.post('/api/sources/save', async (request) => {
+    const body = bodyAs<{ originalId?: string | null; definition?: unknown; plugin?: { manifest?: unknown; code?: unknown } }>(request);
+    const originalId = typeof body.originalId === 'string' && body.originalId.trim() ? body.originalId.trim() : null;
+    return { source: await registry.saveSource(originalId, { definition: body.definition, plugin: body.plugin }) };
+  });
+
+  app.post('/api/sources/restore-builtin', async () => registry.restoreBuiltinSources());
+
+  app.delete('/api/sources/:id', async (request) => {
+    const { id } = request.params as { id: string };
+    return registry.removeSource(id);
+  });
 
   app.get('/api/custom-sources', async () => ({
     sources: registry.list().filter((s) => s.custom),
@@ -372,6 +401,7 @@ async function main(): Promise<void> {
                 sourceId: target.sourceId,
                 name: target.name,
                 type: target.type,
+                category: target.category,
                 experimental: target.experimental,
                 status: 'error',
                 count: 0,
@@ -392,8 +422,50 @@ async function main(): Promise<void> {
   app.get('/api/downloads', async () => ({ downloads: db.listDownloads(100) }));
 
   app.post('/api/downloads', async (request, reply) => {
-    const body = bodyAs<{ bookId: string; format: string }>(request);
-    const download = await downloader.enqueue({ bookId: String(body.bookId ?? ''), format: String(body.format ?? '') });
+    const body = bodyAs<{
+      bookId?: string;
+      format?: string;
+      sourceId?: string;
+      url?: string;
+      title?: string;
+      authors?: string[];
+      filename?: string;
+    }>(request);
+    const bookId = String(body.bookId ?? '');
+    const format = String(body.format ?? '');
+    const sourceId = String(body.sourceId ?? '');
+    const url = String(body.url ?? '');
+    let download: Awaited<ReturnType<Downloader['enqueue']>> | null = null;
+    if (bookId) {
+      const cached = registry.getBook(bookId);
+      if (cached) {
+        const fmt = format.trim().toLowerCase();
+        const hasOption = cached.downloads.some((d) => d.format.toLowerCase() === fmt);
+        let canResolve = false;
+        try {
+          canResolve = Boolean(registry.getRuntime(cached.sourceId).resolveDownload);
+        } catch {
+          canResolve = false;
+        }
+        if (hasOption || canResolve || !url) {
+          download = await downloader.enqueue({ bookId, format });
+        }
+      }
+    }
+    if (!download && url) {
+      download = await downloader.enqueueDirect({
+        bookId: bookId || undefined,
+        sourceId,
+        format,
+        url,
+        title: body.title,
+        authors: Array.isArray(body.authors) ? body.authors.map(String) : undefined,
+        filename: body.filename,
+      });
+    }
+    if (!download) {
+      download = await downloader.enqueue({ bookId, format });
+    }
     return reply.code(202).send({ download });
   });
 

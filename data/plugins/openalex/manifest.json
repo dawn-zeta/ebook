@@ -1,0 +1,29 @@
+{
+  "id": "openalex",
+  "name": "OpenAlex 学术文献",
+  "version": "1.2.0",
+  "type": "plugin",
+  "entry": "index.ts",
+  "description": "OpenAlex 开放学术知识图谱，检索论文、预印本、会议与书籍章节，优先提供开放获取 PDF 链接与官网/DOI 入口。",
+  "homepage": "https://openalex.org/",
+  "license": "open-access",
+  "licenseNote": "OpenAlex 为开放元数据；开放获取文献提供 PDF 链接，其余仅提供元数据与官网/DOI 入口，具体版权以出版方为准。",
+  "domains": [
+    "openalex.org",
+    "api.openalex.org"
+  ],
+  "rateLimit": {
+    "rps": 2
+  },
+  "headers": {
+    "Accept": "application/json"
+  },
+  "auth": {
+    "type": "none"
+  },
+  "timeoutMs": 15000,
+  "category": "paper",
+  "readDomains": [
+    "*"
+  ]
+}

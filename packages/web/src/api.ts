@@ -44,6 +44,7 @@ export interface OnlineReadPage {
   nextUrl?: string;
   prevLabel?: string;
   nextLabel?: string;
+  downloads?: DownloadOption[];
   truncated: boolean;
   fetchedAt: number;
 }
@@ -83,9 +84,12 @@ export interface SourceStatus {
   license: LicenseCode;
   licenseNote?: string;
   domains: string[];
+  readDomains?: string[];
+  category: 'book' | 'paper';
   experimental: boolean;
   enabled: boolean;
   custom: boolean;
+  storage?: string;
   requiresBrowser: boolean;
   auth?: AuthConfig;
   canBrowserLogin: boolean;
@@ -105,10 +109,19 @@ export interface CustomSourceValidateResult {
   summary: {
     id: string;
     name: string;
-    type: 'rule' | 'portal';
+    type: 'plugin' | 'rule' | 'portal';
     version: string;
     domains: string[];
   } | null;
+}
+
+export interface SourceDefinition {
+  id: string;
+  type: 'plugin' | 'rule' | 'portal';
+  definition?: Record<string, unknown>;
+  manifest?: Record<string, unknown>;
+  code?: string;
+  entry?: string;
 }
 
 export interface CustomSourceTestResult {
@@ -151,6 +164,7 @@ export interface SourceSearchStatus {
   sourceId: string;
   name: string;
   type: 'plugin' | 'rule' | 'portal';
+  category: 'book' | 'paper';
   status: 'ok' | 'empty' | 'skipped' | 'login-required' | 'timeout' | 'cooldown' | 'error';
   count: number;
   elapsedMs: number;
@@ -319,6 +333,11 @@ export const SOURCE_TYPE_LABEL: Record<string, string> = {
   plugin: '插件',
   rule: '规则',
   portal: '门户',
+};
+
+export const SOURCE_CATEGORY_LABEL: Record<string, string> = {
+  book: '图书',
+  paper: '论文',
 };
 
 export function formatBytes(n: number | null | undefined): string {

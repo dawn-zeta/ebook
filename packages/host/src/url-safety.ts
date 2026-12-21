@@ -97,6 +97,15 @@ export function isHostInDomains(hostname: string, domains: string[]): boolean {
   return domains.some((d) => hostMatchesDomain(hostname, d));
 }
 
+// 在线阅读/打开原网页时允许的域名：manifest.domains + readDomains；readDomains 中的 "*" 表示允许任意公开互联网域名（仍受 SSRF 校验约束）
+export function isReadHostAllowed(hostname: string, manifest: { domains?: string[]; readDomains?: string[] }): boolean {
+  const readDomains = manifest.readDomains ?? [];
+  if (readDomains.some((d) => d.trim() === '*')) return true;
+  const domains = [...(manifest.domains ?? []), ...readDomains];
+  if (domains.length === 0) return true;
+  return isHostInDomains(hostname, domains);
+}
+
 export function hostOf(raw: string): string {
   try {
     return new URL(raw).hostname.toLowerCase();

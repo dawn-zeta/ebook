@@ -69,6 +69,15 @@ function downloadName(item: LibraryRecord): string {
   return `${item.title}.${ext}`;
 }
 
+function canReadInApp(item: LibraryRecord): boolean {
+  const f = (item.format || '').toLowerCase();
+  const ext = (item.filePath.split('.').pop() || '').toLowerCase();
+  if (f.includes('epub') || f.includes('kepub') || ext === 'epub') return true;
+  if (f.includes('pdf') || ext === 'pdf') return true;
+  if (f === 'txt' || f === 'text' || f === 'text/plain' || ext === 'txt') return true;
+  return false;
+}
+
 onMounted(load);
 </script>
 
@@ -77,7 +86,7 @@ onMounted(load);
     <div class="page-head">
       <div>
         <h1>我的图书馆</h1>
-        <div class="sub">已下载到本地的电子书位于 <span class="mono" style="overflow-wrap: anywhere">{{ downloadDir }}</span>，支持 EPUB / PDF / TXT 在线阅读并自动记录进度。</div>
+        <div class="sub">已下载到本地的电子书位于 <span class="mono" style="overflow-wrap: anywhere">{{ downloadDir }}</span>，支持 EPUB / PDF / TXT 在线阅读并自动记录进度；其他格式可保存后使用外部阅读器打开。</div>
       </div>
       <div class="row">
         <span v-if="items.length" class="muted small">共 {{ items.length }} 本</span>
@@ -114,6 +123,7 @@ onMounted(load);
           <div class="small muted">{{ item.authors?.length ? item.authors.join(' / ') : '未知作者' }}</div>
           <div class="row" style="gap: 6px; margin-top: 2px">
             <span class="badge badge-info">{{ item.format.toUpperCase() }}</span>
+            <span v-if="!canReadInApp(item)" class="badge badge-warn" title="该格式暂不支持应用内阅读，请保存后使用外部阅读器打开">需外部阅读器</span>
             <span class="badge badge-muted">{{ LICENSE_LABEL[item.license] || item.license }}</span>
             <span class="small muted">{{ formatBytes(item.size) }}</span>
             <span class="small muted">加入于 {{ formatTime(item.addedAt) }}</span>
@@ -125,10 +135,15 @@ onMounted(load);
             <div class="small muted">{{ progressText(item) }}</div>
           </div>
           <div class="row" style="margin-top: 4px">
-            <RouterLink class="btn btn-primary btn-sm" :to="`/read/${item.id}`">
+            <RouterLink v-if="canReadInApp(item)" class="btn btn-primary btn-sm" :to="`/read/${item.id}`">
               {{ item.progress ? '继续阅读' : '开始阅读' }}
             </RouterLink>
-            <a class="btn btn-sm" :href="`/api/library/${item.id}/file`" :download="downloadName(item)">保存文件</a>
+            <a
+              class="btn btn-sm"
+              :class="{ 'btn-primary': !canReadInApp(item) }"
+              :href="`/api/library/${item.id}/file`"
+              :download="downloadName(item)"
+            >保存文件</a>
             <button class="btn btn-danger btn-sm" :disabled="deleting === item.id" @click="remove(item)">
               {{ deleting === item.id ? '删除中…' : '删除' }}
             </button>

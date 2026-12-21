@@ -43,6 +43,8 @@ export interface PortalSpec {
   license: LicenseCode;
   licenseNote?: string;
   domains?: string[];
+  readDomains?: string[];
+  category?: 'book' | 'paper';
   experimental?: boolean;
   timeoutMs?: number;
   auth: AuthConfig;
@@ -134,6 +136,8 @@ export class PortalRuntime implements SourceRuntime {
       license: spec.license,
       licenseNote: spec.licenseNote,
       domains: [...domains],
+      readDomains: spec.readDomains,
+      category: spec.category,
       auth: spec.auth,
       experimental: spec.experimental,
       timeoutMs: spec.timeoutMs,

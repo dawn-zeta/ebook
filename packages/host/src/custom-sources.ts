@@ -11,19 +11,28 @@ export interface CustomSourceValidation {
   errors: string[];
 }
 
-const LICENSES: LicenseCode[] = ['public-domain', 'open-access', 'metadata-only', 'external', 'copyrighted'];
+export const LICENSES: LicenseCode[] = ['public-domain', 'open-access', 'metadata-only', 'external', 'copyrighted'];
 export const CUSTOM_SOURCE_ID_RE = /^[a-z0-9][a-z0-9_-]{0,47}$/;
+export const PLUGIN_ENTRY_RE = /^[A-Za-z0-9_][A-Za-z0-9_.-]{0,63}$/;
 
 function isPlainObject(value: unknown): value is Record<string, unknown> {
   return Boolean(value) && typeof value === 'object' && !Array.isArray(value);
 }
 
-function isStringRecord(value: unknown): boolean {
+export function isStringRecord(value: unknown): boolean {
   return isPlainObject(value) && Object.values(value).every((v) => typeof v === 'string');
 }
 
-function isStringArray(value: unknown): boolean {
+export function isStringArray(value: unknown): boolean {
   return Array.isArray(value) && value.every((v) => typeof v === 'string' && v.trim().length > 0);
+}
+
+export function validReadDomains(value: unknown): boolean {
+  if (!isStringArray(value)) return false;
+  return (value as string[]).every((d) => {
+    const t = d.trim().toLowerCase();
+    return t === '*' || /^\.?[a-z0-9]([a-z0-9.-]*[a-z0-9])?$/.test(t);
+  });
 }
 
 function isHttpUrlTemplate(value: string): boolean {
@@ -41,14 +50,18 @@ function isHttpUrlTemplate(value: string): boolean {
   }
 }
 
-function checkTimeout(value: unknown, errors: string[]): void {
+export function isPlainObjectValue(value: unknown): value is Record<string, unknown> {
+  return isPlainObject(value);
+}
+
+export function checkTimeout(value: unknown, errors: string[]): void {
   if (value === undefined) return;
   if (typeof value !== 'number' || !Number.isFinite(value) || value < 1000 || value > 120000) {
     errors.push('timeoutMs 必须是 1000~120000 之间的数字（毫秒）');
   }
 }
 
-function checkAuth(value: unknown, errors: string[]): void {
+export function checkAuth(value: unknown, errors: string[]): void {
   if (value === undefined) return;
   if (!isPlainObject(value)) {
     errors.push('auth 必须是对象');
@@ -82,6 +95,12 @@ export function validateCustomSource(raw: unknown): CustomSourceValidation {
 
   if (obj.domains !== undefined && !isStringArray(obj.domains)) {
     errors.push('domains 必须是非空字符串数组，例如 ["example.com"]');
+  }
+  if (obj.readDomains !== undefined && !validReadDomains(obj.readDomains)) {
+    errors.push('readDomains 必须是域名数组（例如 ["example.com"]，或 ["*"] 允许任意公开网站）');
+  }
+  if (obj.category !== undefined && obj.category !== 'book' && obj.category !== 'paper') {
+    errors.push('category 只能是 "book"（图书）或 "paper"（论文）');
   }
   checkAuth(obj.auth, errors);
   checkTimeout(obj.timeoutMs, errors);

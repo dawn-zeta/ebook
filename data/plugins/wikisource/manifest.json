@@ -1,0 +1,16 @@
+{
+  "id": "wikisource",
+  "name": "维基文库（中文）",
+  "version": "1.1.0",
+  "type": "plugin",
+  "entry": "index.ts",
+  "description": "通过 MediaWiki 公开接口检索中文维基文库，收录公版古籍与自由许可文献，支持应用内在线阅读并可通过 Wikisource 导出工具下载 EPUB。",
+  "homepage": "https://zh.wikisource.org/",
+  "license": "open-access",
+  "licenseNote": "维基文库收录的公版与自由许可文献；页面内容通常以 CC BY-SA 协议发布，具体以官网为准。",
+  "domains": ["zh.wikisource.org", "wikisource.org", "ws-export.wmcloud.org"],
+  "rateLimit": { "rps": 1 },
+  "headers": { "Accept": "application/json" },
+  "auth": { "type": "none" },
+  "timeoutMs": 15000
+}

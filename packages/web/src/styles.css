@@ -506,3 +506,49 @@ pre.logs {
     padding: 12px;
   }
 }
+
+.app-shell.is-mobile .header-inner {
+  flex-wrap: nowrap;
+  align-items: center;
+  padding: 8px 12px;
+  gap: 10px;
+}
+
+.app-shell.is-mobile .brand {
+  font-size: 17px;
+  flex: 0 0 auto;
+}
+
+.app-shell.is-mobile .brand small {
+  display: none;
+}
+
+.app-shell.is-mobile .nav {
+  flex-wrap: nowrap;
+  overflow-x: auto;
+  -webkit-overflow-scrolling: touch;
+  scrollbar-width: none;
+  padding-bottom: 2px;
+}
+
+.app-shell.is-mobile .nav::-webkit-scrollbar {
+  display: none;
+}
+
+.app-shell.is-mobile .nav a {
+  padding: 6px 10px;
+  font-size: 13px;
+  flex: 0 0 auto;
+}
+
+.app-shell.is-mobile .app-main {
+  padding: 12px 12px 44px;
+}
+
+.app-shell.is-mobile .card {
+  padding: 12px;
+}
+
+.app-shell.is-mobile .page-head h1 {
+  font-size: 20px;
+}

@@ -1,10 +1,10 @@
 {
   "id": "gutendex",
   "name": "Project Gutenberg（Gutendex）",
-  "version": "1.0.0",
+  "version": "1.1.0",
   "type": "plugin",
   "entry": "index.ts",
-  "description": "古登堡计划公版电子书，通过公开接口 gutendex.com 检索，并提供古登堡官网的 EPUB / HTML / TXT 下载地址。",
+  "description": "古登堡计划公版电子书，通过公开接口 gutendex.com 检索，提供古登堡官网的 EPUB / TXT / Kindle 下载，并支持应用内在线阅读官网 HTML 全文。",
   "homepage": "https://www.gutenberg.org/",
   "license": "public-domain",
   "licenseNote": "Project Gutenberg 收录的公版电子书（版权状态因国家/地区而异，请自行确认本地法律）。",

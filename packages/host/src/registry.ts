@@ -1,13 +1,21 @@
 import fs from 'node:fs';
+import os from 'node:os';
 import path from 'node:path';
 import type { AuthConfig, Book, LicenseCode, SearchPage, SessionCheck, SourceManifest, SourceType } from '../../sdk/src/index.ts';
 import type { BrowserManager } from './browser-manager.ts';
-import { CUSTOM_DIR, PLUGIN_DIR, PORTAL_DIR, PORTAL_TIMEOUT_MS, RULE_DIR, SOURCE_TIMEOUT_MS, STATE_PATH } from './config.ts';
-import { validateCustomSource, type CustomSourceKind, type CustomSourceSpec } from './custom-sources.ts';
+import { CUSTOM_DIR, DATA_DIR, PLUGIN_DIR, PORTAL_DIR, PORTAL_TIMEOUT_MS, RULE_DIR, SEED_DIR, SOURCE_TIMEOUT_MS, STATE_PATH } from './config.ts';
+import {
+  CUSTOM_SOURCE_ID_RE,
+  PLUGIN_ENTRY_RE,
+  validateCustomSource,
+  type CustomSourceKind,
+  type CustomSourceSpec,
+} from './custom-sources.ts';
 import { SourceError, toSourceError } from './errors.ts';
 import type { HttpClient } from './http-client.ts';
 import { ONLINE_READ_TIMEOUT_MS, readOnlinePage, type OnlineReadResult } from './online-reader.ts';
 import { PluginRuntime } from './plugin-runner.ts';
+import { validatePluginBundle } from './plugin-spec.ts';
 import { loadPortalSpecs, PortalRuntime, type PortalSpec } from './portal-source.ts';
 import { RuleRuntime, validateRuleSpec, type RuleSpec } from './rule-source.ts';
 import type { SessionStore } from './session-store.ts';
@@ -36,9 +44,12 @@ export interface SourceStatus {
   license: LicenseCode;
   licenseNote?: string;
   domains: string[];
+  readDomains?: string[];
+  category: 'book' | 'paper';
   experimental: boolean;
   enabled: boolean;
   custom: boolean;
+  storage?: string;
   requiresBrowser: boolean;
   auth?: AuthConfig;
   canBrowserLogin: boolean;
@@ -57,6 +68,7 @@ export interface SourceSearchStatus {
   sourceId: string;
   name: string;
   type: SourceType;
+  category: 'book' | 'paper';
   status: 'ok' | 'empty' | 'skipped' | 'login-required' | 'timeout' | 'cooldown' | 'error';
   count: number;
   elapsedMs: number;
@@ -75,6 +87,7 @@ export interface SearchSourceTarget {
   sourceId: string;
   name: string;
   type: SourceType;
+  category: 'book' | 'paper';
   experimental?: boolean;
 }
 
@@ -90,6 +103,34 @@ export interface CustomSourceTestResult {
   hasMore: boolean;
   elapsedMs: number;
   books: Book[];
+}
+
+export interface SourceDefinition {
+  id: string;
+  type: SourceType;
+  definition?: Record<string, unknown>;
+  manifest?: Record<string, unknown>;
+  code?: string;
+  entry?: string;
+}
+
+export interface SourceValidationSummary {
+  id: string;
+  name: string;
+  type: SourceType;
+  version: string;
+  domains: string[];
+}
+
+export interface SourceValidationResult {
+  valid: boolean;
+  errors: string[];
+  summary: SourceValidationSummary | null;
+}
+
+export interface SourcePayload {
+  definition?: unknown;
+  plugin?: { manifest?: unknown; code?: unknown };
 }
 
 interface BuiltSource {
@@ -129,7 +170,11 @@ function validatePluginManifest(raw: unknown, dir: string): { manifest?: SourceM
     errors.push(`license 必须是 ${LICENSES.join(' / ')} 之一`);
   }
   const entry = typeof r.entry === 'string' && r.entry.trim() ? r.entry.trim() : 'index.ts';
-  if (!fs.existsSync(path.resolve(dir, entry))) errors.push(`插件入口不存在：${entry}`);
+  if (!PLUGIN_ENTRY_RE.test(entry) || entry.includes('..')) {
+    errors.push('entry 只能是单个文件名（例如 index.ts）');
+  } else if (!fs.existsSync(path.resolve(dir, entry))) {
+    errors.push(`插件入口不存在：${entry}`);
+  }
   if (errors.length > 0) return { errors };
   return { manifest: raw as SourceManifest, errors: [] };
 }
@@ -200,8 +245,17 @@ export class SourceRegistry {
   private saveState(): void {
     const sources: SourceState = {};
     for (const e of this.entries) sources[e.id] = { enabled: e.enabled };
+    this.state = sources;
     fs.mkdirSync(path.dirname(STATE_PATH), { recursive: true });
     fs.writeFileSync(STATE_PATH, JSON.stringify({ sources }, null, 2));
+  }
+
+  private relToData(file: string): string {
+    return path.relative(DATA_DIR, file).split(path.sep).join('/');
+  }
+
+  seedAvailable(): boolean {
+    return Boolean(SEED_DIR && fs.existsSync(SEED_DIR));
   }
 
   private checkDuplicateIds(): void {
@@ -459,9 +513,12 @@ export class SourceRegistry {
         license: manifest?.license ?? 'external',
         licenseNote: manifest?.licenseNote,
         domains: manifest?.domains ?? [],
+        readDomains: manifest?.readDomains,
+        category: manifest?.category === 'paper' ? 'paper' : 'book',
         experimental: Boolean(manifest?.experimental),
         enabled: entry.enabled,
         custom: entry.custom,
+        storage: this.relToData(entry.file),
         requiresBrowser: entry.kind === 'portal',
         auth,
         canBrowserLogin: Boolean(manifest?.auth?.loginUrl) && manifest?.auth?.type === 'browser-session',
@@ -538,6 +595,10 @@ export class SourceRegistry {
     return this.bookCache.get(bookId);
   }
 
+  rememberBook(book: Book): void {
+    this.cacheBooks([book]);
+  }
+
   private cacheBooks(books: Book[]): void {
     for (const b of books) {
       this.bookCache.set(b.id, b);
@@ -553,6 +614,7 @@ export class SourceRegistry {
       sourceId: entry.id,
       name: entry.runtime?.manifest.name ?? entry.id,
       type: entry.kind,
+      category: entry.runtime?.manifest.category === 'paper' ? 'paper' : 'book',
       experimental: Boolean(entry.runtime?.manifest.experimental),
     }));
   }
@@ -578,7 +640,14 @@ export class SourceRegistry {
     const name = entry.runtime?.manifest.name ?? entry.id;
     const type = entry.kind;
     const started = Date.now();
-    const base = { sourceId: entry.id, name, type, experimental: Boolean(entry.runtime?.manifest.experimental) };
+    const manifest = entry.runtime?.manifest;
+    const base = {
+      sourceId: entry.id,
+      name,
+      type,
+      category: manifest?.category === 'paper' ? ('paper' as const) : ('book' as const),
+      experimental: Boolean(manifest?.experimental),
+    };
     const fail = (status: SourceSearchStatus['status'], message: string, count = 0): SourceSearchOutcome => ({
       status: { ...base, status, count, elapsedMs: Date.now() - started, message },
       books: [],
@@ -593,8 +662,8 @@ export class SourceRegistry {
       const avail = this.browser.availability();
       if (!avail.available) return fail('skipped', `浏览器不可用：${avail.message}`);
     }
-    const manifest = entry.runtime.manifest;
-    const timeoutMs = manifest.timeoutMs ?? (entry.kind === 'portal' ? PORTAL_TIMEOUT_MS : SOURCE_TIMEOUT_MS);
+    const runtimeManifest = entry.runtime.manifest;
+    const timeoutMs = runtimeManifest.timeoutMs ?? (entry.kind === 'portal' ? PORTAL_TIMEOUT_MS : SOURCE_TIMEOUT_MS);
     try {
       const res: SearchPage = await withTimeout(entry.runtime.search({ keyword: kw, page }), timeoutMs, name);
       const books = Array.isArray(res.books) ? res.books.filter((b) => b && b.id && b.title) : [];
@@ -694,93 +763,292 @@ export class SourceRegistry {
     return path.join(CUSTOM_DIR, `${id}.json`);
   }
 
-  async saveCustomSource(originalId: string | null, rawDefinition: unknown): Promise<SourceStatus> {
+  private async cleanupSourceResidue(sourceId: string): Promise<void> {
+    this.clearBookCacheFor(sourceId);
+    this.sessions.clear(sourceId);
+    this.http.clearCooldown(sourceId);
+    try {
+      await fs.promises.rm(this.browser.profileDirFor(sourceId), { recursive: true, force: true });
+    } catch {
+      // 浏览器 profile 可能被短暂占用，忽略清理失败
+    }
+  }
+
+  private safeUnlink(file: string, baseDir: string): void {
+    try {
+      const resolved = path.resolve(file);
+      const base = `${path.resolve(baseDir)}${path.sep}`;
+      if (resolved.startsWith(base) && fs.existsSync(resolved)) fs.unlinkSync(resolved);
+    } catch {
+      // 旧文件可能已被手动移除
+    }
+  }
+
+  getSourceDefinition(sourceId: string): SourceDefinition {
+    const entry = this.getEntry(sourceId);
+    if (entry.kind === 'plugin') {
+      const manifestFile = path.join(entry.file, 'manifest.json');
+      let manifestRaw: unknown;
+      try {
+        manifestRaw = JSON.parse(fs.readFileSync(manifestFile, 'utf8')) as unknown;
+      } catch (err) {
+        throw new SourceError('NOT_CONFIGURED', `读取插件 manifest.json 失败：${(err as Error).message}`);
+      }
+      if (!manifestRaw || typeof manifestRaw !== 'object' || Array.isArray(manifestRaw)) {
+        throw new SourceError('PARSE', '插件 manifest.json 不是 JSON 对象');
+      }
+      const manifest = manifestRaw as Record<string, unknown>;
+      const entryName =
+        typeof manifest.entry === 'string' && manifest.entry.trim() && PLUGIN_ENTRY_RE.test(manifest.entry.trim()) && !manifest.entry.includes('..')
+          ? manifest.entry.trim()
+          : 'index.ts';
+      let code: string;
+      try {
+        code = fs.readFileSync(path.join(entry.file, entryName), 'utf8');
+      } catch (err) {
+        throw new SourceError('NOT_CONFIGURED', `读取插件入口文件失败（${entryName}）：${(err as Error).message}`);
+      }
+      return { id: entry.id, type: 'plugin', manifest, code, entry: entryName };
+    }
+    let raw: unknown;
+    try {
+      raw = JSON.parse(fs.readFileSync(entry.file, 'utf8')) as unknown;
+    } catch (err) {
+      throw new SourceError('NOT_CONFIGURED', `读取书源定义文件失败：${(err as Error).message}`);
+    }
+    if (!raw || typeof raw !== 'object' || Array.isArray(raw)) {
+      throw new SourceError('PARSE', '书源定义文件不是 JSON 对象');
+    }
+    return { id: entry.id, type: entry.kind, definition: raw as Record<string, unknown> };
+  }
+
+  async validateSourcePayload(payload: SourcePayload): Promise<SourceValidationResult> {
+    if (payload.plugin !== undefined) {
+      const { manifest, errors } = await validatePluginBundle(payload.plugin?.manifest, payload.plugin?.code);
+      if (!manifest) return { valid: false, errors: errors.length > 0 ? errors : ['插件书源定义无效'], summary: null };
+      return {
+        valid: true,
+        errors: [],
+        summary: { id: manifest.id, name: manifest.name, type: 'plugin', version: manifest.version, domains: manifest.domains ?? [] },
+      };
+    }
+    const { spec, kind, errors } = validateCustomSource(payload.definition);
+    if (!spec || !kind) return { valid: false, errors: errors.length > 0 ? errors : ['书源定义无效'], summary: null };
+    return {
+      valid: true,
+      errors: [],
+      summary: { id: spec.id, name: spec.name, type: kind, version: spec.version, domains: spec.domains ?? [] },
+    };
+  }
+
+  async saveSource(originalId: string | null, payload: SourcePayload): Promise<SourceStatus> {
+    if (payload.plugin !== undefined) return this.savePluginSource(originalId, payload.plugin?.manifest, payload.plugin?.code);
+    return this.saveJsonSource(originalId, payload.definition);
+  }
+
+  private async saveJsonSource(originalId: string | null, rawDefinition: unknown): Promise<SourceStatus> {
     const { spec, kind, errors } = validateCustomSource(rawDefinition);
     if (!spec || !kind) throw new SourceError('NOT_CONFIGURED', errors.join('；') || '书源定义无效');
     const newId = spec.id;
     let old: SourceEntry | undefined;
     if (originalId) {
       old = this.getEntry(originalId);
-      if (!old.custom) throw new SourceError('UNSUPPORTED', '只能编辑自定义书源');
+      if (old.kind === 'plugin') throw new SourceError('UNSUPPORTED', '这是插件书源，请使用插件编辑器修改 manifest 与入口代码');
     }
     const conflict = this.entries.find((e) => e.id === newId && e !== old);
     if (conflict) throw new SourceError('NOT_CONFIGURED', `书源 ID 已存在：${newId}（请更换 id）`);
-    const newFile = this.customFileFor(newId);
-    const sameFile = Boolean(old && path.resolve(old.file) === path.resolve(newFile));
-    if (!sameFile && fs.existsSync(newFile)) {
-      throw new SourceError('NOT_CONFIGURED', `自定义书源文件已存在：custom/${newId}.json`);
+    let targetFile: string;
+    if (old && old.kind === kind && old.id === newId) {
+      targetFile = old.file;
+    } else if (old && old.custom) {
+      targetFile = this.customFileFor(newId);
+    } else if (old) {
+      targetFile = path.join(kind === 'rule' ? RULE_DIR : PORTAL_DIR, `${newId}.json`);
+    } else {
+      targetFile = this.customFileFor(newId);
     }
-    fs.mkdirSync(CUSTOM_DIR, { recursive: true });
+    const oldFile = old ? path.resolve(old.file) : '';
+    const targetResolved = path.resolve(targetFile);
+    if ((!old || targetResolved !== oldFile) && fs.existsSync(targetFile)) {
+      throw new SourceError('NOT_CONFIGURED', `目标书源文件已存在：data/${this.relToData(targetFile)}`);
+    }
+    fs.mkdirSync(path.dirname(targetFile), { recursive: true });
     const definition = { ...(spec as unknown as Record<string, unknown>) };
-    fs.writeFileSync(newFile, `${JSON.stringify(definition, null, 2)}\n`, 'utf8');
+    fs.writeFileSync(targetFile, `${JSON.stringify(definition, null, 2)}\n`, 'utf8');
     const runtime = this.buildCustomRuntime(spec, kind);
     if (old) {
       const oldId = old.id;
-      const oldFile = old.file;
+      const oldKind = old.kind;
       old.runtime?.dispose?.();
+      if (targetResolved !== oldFile) this.safeUnlink(old.file, path.dirname(old.file));
+      if (targetResolved !== oldFile || oldId !== newId || oldKind !== kind) {
+        await this.cleanupSourceResidue(oldId);
+      }
+      this.clearBookCacheFor(newId);
       old.id = newId;
       old.kind = kind;
-      old.file = newFile;
+      old.file = targetFile;
       old.runtime = runtime;
       old.errors = [];
-      old.custom = true;
       old.sessionCache = undefined;
-      this.clearBookCacheFor(newId);
-      if (!sameFile) {
-        try {
-          fs.unlinkSync(oldFile);
-        } catch {
-          // 旧文件可能已被手动移除
-        }
-        this.clearBookCacheFor(oldId);
-        this.sessions.clear(oldId);
-        this.http.clearCooldown(oldId);
-        try {
-          await fs.promises.rm(this.browser.profileDirFor(oldId), { recursive: true, force: true });
-        } catch {
-          // 浏览器 profile 可能被短暂占用，忽略清理失败
-        }
-      }
+      old.logs = [];
       this.saveState();
-      this.recordLog(newId, oldId === newId ? '自定义书源已更新' : `自定义书源已重命名：${oldId} → ${newId}`);
-    } else {
-      this.entries.push({
-        id: newId,
-        kind,
-        file: newFile,
-        runtime,
-        errors: [],
-        enabled: this.state[newId]?.enabled !== false,
-        logs: [],
-        custom: true,
-      });
-      this.saveState();
-      this.recordLog(newId, '已创建自定义书源');
+      this.recordLog(newId, oldId === newId ? '书源已更新' : `书源已保存并重命名：${oldId} → ${newId}`);
+      return this.statusOf(newId);
     }
+    fs.mkdirSync(CUSTOM_DIR, { recursive: true });
+    this.entries.push({
+      id: newId,
+      kind,
+      file: targetFile,
+      runtime,
+      errors: [],
+      enabled: this.state[newId]?.enabled !== false,
+      logs: [],
+      custom: true,
+    });
+    this.saveState();
+    this.recordLog(newId, '已创建书源');
     return this.statusOf(newId);
   }
 
-  getCustomSourceDefinition(sourceId: string): { id: string; type: CustomSourceKind; definition: Record<string, unknown> } {
-    const entry = this.getEntry(sourceId);
-    if (!entry.custom) throw new SourceError('UNSUPPORTED', '只能编辑自定义书源');
-    let raw: unknown;
-    try {
-      raw = JSON.parse(fs.readFileSync(entry.file, 'utf8')) as unknown;
-    } catch (err) {
-      throw new SourceError('NOT_CONFIGURED', `读取自定义书源文件失败：${(err as Error).message}`);
+  private async savePluginSource(originalId: string | null, manifestRaw: unknown, codeRaw: unknown): Promise<SourceStatus> {
+    const { manifest, code, entry, errors } = await validatePluginBundle(manifestRaw, codeRaw);
+    if (!manifest || code === undefined || !entry) throw new SourceError('NOT_CONFIGURED', errors.join('；') || '插件书源定义无效');
+    const newId = manifest.id;
+    let old: SourceEntry | undefined;
+    if (originalId) {
+      old = this.getEntry(originalId);
+      if (old.kind !== 'plugin') throw new SourceError('UNSUPPORTED', '这是规则/门户书源，请使用 JSON 编辑器修改');
     }
-    if (!raw || typeof raw !== 'object' || Array.isArray(raw)) {
-      throw new SourceError('PARSE', '自定义书源文件不是 JSON 对象');
+    const conflict = this.entries.find((e) => e.id === newId && e !== old);
+    if (conflict) throw new SourceError('NOT_CONFIGURED', `书源 ID 已存在：${newId}（请更换 id）`);
+    const pluginBase = `${path.resolve(PLUGIN_DIR)}${path.sep}`;
+    const oldDir = old ? path.resolve(old.file) : '';
+    if (old && !oldDir.startsWith(pluginBase)) {
+      throw new SourceError('UNSUPPORTED', '原插件目录不在 data/plugins 下，无法保存');
     }
-    return { id: entry.id, type: entry.kind === 'portal' ? 'portal' : 'rule', definition: raw as Record<string, unknown> };
+    let oldEntryName = '';
+    if (old) {
+      try {
+        const oldManifest = JSON.parse(fs.readFileSync(path.join(oldDir, 'manifest.json'), 'utf8')) as { entry?: unknown };
+        const e =
+          typeof oldManifest.entry === 'string' && oldManifest.entry.trim() && PLUGIN_ENTRY_RE.test(oldManifest.entry.trim()) && !oldManifest.entry.includes('..')
+            ? oldManifest.entry.trim()
+            : 'index.ts';
+        oldEntryName = e;
+      } catch {
+        oldEntryName = '';
+      }
+    }
+    const dirName = old && old.id === newId ? path.basename(oldDir) : newId;
+    const targetDir = path.join(PLUGIN_DIR, dirName);
+    const targetResolved = path.resolve(targetDir);
+    if (!targetResolved.startsWith(pluginBase)) throw new SourceError('NOT_CONFIGURED', '插件目录无效');
+    if (old) {
+      if (targetResolved !== oldDir && fs.existsSync(targetDir)) {
+        throw new SourceError('NOT_CONFIGURED', `插件目录已存在：data/plugins/${dirName}`);
+      }
+    } else if (fs.existsSync(targetDir)) {
+      throw new SourceError('NOT_CONFIGURED', `插件目录已存在：data/plugins/${dirName}（请更换 id 或先删除同名目录）`);
+    }
+    const entryFile = path.join(targetDir, entry);
+    fs.mkdirSync(targetDir, { recursive: true });
+    fs.writeFileSync(path.join(targetDir, 'manifest.json'), `${JSON.stringify(manifest, null, 2)}\n`, 'utf8');
+    fs.writeFileSync(entryFile, `${code}\n`, 'utf8');
+    if (old) {
+      if (oldEntryName) {
+        const oldEntryFile = path.join(oldDir, oldEntryName);
+        if (path.resolve(oldEntryFile) !== path.resolve(entryFile)) this.safeUnlink(oldEntryFile, oldDir);
+      }
+      if (targetResolved !== oldDir) {
+        try {
+          fs.rmSync(oldDir, { recursive: true, force: true });
+        } catch {
+          // 旧插件目录清理失败不影响新目录
+        }
+      }
+    }
+    const runtime = new PluginRuntime(manifest, targetDir, this.http);
+    if (old) {
+      const oldId = old.id;
+      old.runtime?.dispose?.();
+      if (oldId !== newId) await this.cleanupSourceResidue(oldId);
+      this.clearBookCacheFor(newId);
+      old.id = newId;
+      old.kind = 'plugin';
+      old.file = targetDir;
+      old.runtime = runtime;
+      old.errors = [];
+      old.sessionCache = undefined;
+      old.logs = [];
+      this.saveState();
+      this.recordLog(newId, oldId === newId ? '插件书源已更新' : `插件书源已保存并重命名：${oldId} → ${newId}`);
+      return this.statusOf(newId);
+    }
+    this.entries.push({
+      id: newId,
+      kind: 'plugin',
+      file: targetDir,
+      runtime,
+      errors: [],
+      enabled: this.state[newId]?.enabled !== false,
+      logs: [],
+      custom: false,
+    });
+    this.saveState();
+    this.recordLog(newId, '已创建插件书源');
+    return this.statusOf(newId);
   }
 
-  async testCustomSource(rawDefinition: unknown, keyword: string): Promise<CustomSourceTestResult> {
-    const { spec, kind, errors } = validateCustomSource(rawDefinition);
-    if (!spec || !kind) throw new SourceError('NOT_CONFIGURED', errors.join('；') || '书源定义无效');
+  async saveCustomSource(originalId: string | null, rawDefinition: unknown): Promise<SourceStatus> {
+    return this.saveSource(originalId, { definition: rawDefinition });
+  }
+
+  getCustomSourceDefinition(sourceId: string): { id: string; type: CustomSourceKind; definition: Record<string, unknown> } {
+    const def = this.getSourceDefinition(sourceId);
+    if (def.type === 'plugin' || !def.definition) {
+      throw new SourceError('UNSUPPORTED', '插件书源请使用通用书源接口读取定义');
+    }
+    return { id: def.id, type: def.type, definition: def.definition };
+  }
+
+  async testSource(payload: SourcePayload, keyword: string): Promise<CustomSourceTestResult> {
     const kw = String(keyword ?? '').trim();
     if (!kw) throw new SourceError('NOT_CONFIGURED', '请输入测试搜索关键词');
     if (kw.length > 100) throw new SourceError('NOT_CONFIGURED', '测试关键词过长');
+    if (payload.plugin !== undefined) {
+      const { manifest, code, entry, errors } = await validatePluginBundle(payload.plugin?.manifest, payload.plugin?.code);
+      if (!manifest || code === undefined || !entry) throw new SourceError('NOT_CONFIGURED', errors.join('；') || '插件书源定义无效');
+      const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'ebook-plugin-test-'));
+      const runtime = new PluginRuntime(manifest, tmpDir, this.http);
+      const timeoutMs = Math.min((manifest.timeoutMs ?? 15000) + 10000, 60000);
+      const started = Date.now();
+      try {
+        fs.writeFileSync(path.join(tmpDir, 'manifest.json'), `${JSON.stringify(manifest, null, 2)}\n`, 'utf8');
+        fs.writeFileSync(path.join(tmpDir, entry), `${code}\n`, 'utf8');
+        const res = await withTimeout(runtime.search({ keyword: kw, page: 1 }), timeoutMs, manifest.name);
+        const books = Array.isArray(res.books) ? res.books.filter((b) => b && b.id && b.title) : [];
+        const out: CustomSourceTestResult = {
+          keyword: kw,
+          count: books.length,
+          hasMore: Boolean(res.hasMore),
+          elapsedMs: Date.now() - started,
+          books: books.slice(0, 8),
+        };
+        if (typeof res.total === 'number') out.total = res.total;
+        return out;
+      } finally {
+        runtime.dispose();
+        try {
+          fs.rmSync(tmpDir, { recursive: true, force: true });
+        } catch {
+          // 临时目录清理失败可忽略
+        }
+      }
+    }
+    const { spec, kind, errors } = validateCustomSource(payload.definition);
+    if (!spec || !kind) throw new SourceError('NOT_CONFIGURED', errors.join('；') || '书源定义无效');
     const runtime = this.buildCustomRuntime(spec, kind);
     const timeoutMs = spec.timeoutMs ?? (kind === 'portal' ? PORTAL_TIMEOUT_MS : SOURCE_TIMEOUT_MS);
     const started = Date.now();
@@ -801,29 +1069,88 @@ export class SourceRegistry {
     }
   }
 
-  async removeCustomSource(sourceId: string): Promise<{ deleted: boolean; id: string }> {
+  async testCustomSource(rawDefinition: unknown, keyword: string): Promise<CustomSourceTestResult> {
+    return this.testSource({ definition: rawDefinition }, keyword);
+  }
+
+  async removeSource(sourceId: string): Promise<{ deleted: boolean; id: string }> {
     const entry = this.getEntry(sourceId);
-    if (!entry.custom) throw new SourceError('UNSUPPORTED', '只能删除自定义书源');
     await this.browser.closeVisibleWindow(sourceId);
     entry.runtime?.dispose?.();
     try {
       const resolved = path.resolve(entry.file);
-      const base = `${path.resolve(CUSTOM_DIR)}${path.sep}`;
-      if (resolved.startsWith(base) && fs.existsSync(resolved)) fs.unlinkSync(resolved);
+      const base = `${path.resolve(DATA_DIR)}${path.sep}`;
+      if (resolved.startsWith(base)) {
+        if (entry.kind === 'plugin') fs.rmSync(resolved, { recursive: true, force: true });
+        else if (fs.existsSync(resolved)) fs.unlinkSync(resolved);
+      }
     } catch {
       // 文件删除失败不阻塞移除书源
     }
     this.entries = this.entries.filter((e) => e !== entry);
-    this.clearBookCacheFor(sourceId);
-    this.sessions.clear(sourceId);
-    this.http.clearCooldown(sourceId);
-    try {
-      await fs.promises.rm(this.browser.profileDirFor(sourceId), { recursive: true, force: true });
-    } catch {
-      // 浏览器 profile 可能被短暂占用，忽略清理失败
-    }
+    await this.cleanupSourceResidue(sourceId);
     this.saveState();
     return { deleted: true, id: sourceId };
+  }
+
+  async removeCustomSource(sourceId: string): Promise<{ deleted: boolean; id: string }> {
+    return this.removeSource(sourceId);
+  }
+
+  private reloadAll(): void {
+    const enabledById = new Map(this.entries.map((e) => [e.id, e.enabled] as const));
+    for (const e of this.entries) e.runtime?.dispose?.();
+    this.bookCache.clear();
+    const built = this.discover();
+    this.entries = built.map((b) => ({
+      id: b.id,
+      kind: b.kind,
+      file: b.file,
+      runtime: b.runtime,
+      errors: b.errors,
+      enabled: enabledById.get(b.id) ?? (this.state[b.id]?.enabled !== false),
+      logs: [],
+      custom: b.custom,
+    }));
+    this.checkDuplicateIds();
+    this.saveState();
+  }
+
+  restoreBuiltinSources(): { restored: number } {
+    if (!this.seedAvailable()) {
+      throw new SourceError('NOT_CONFIGURED', '当前运行方式未提供内置书源种子目录，无法恢复内置书源');
+    }
+    const copyDir = (src: string, dst: string): void => {
+      fs.mkdirSync(dst, { recursive: true });
+      for (const ent of fs.readdirSync(src, { withFileTypes: true })) {
+        const s = path.join(src, ent.name);
+        const d = path.join(dst, ent.name);
+        if (ent.isDirectory()) copyDir(s, d);
+        else if (ent.isFile()) fs.copyFileSync(s, d);
+      }
+    };
+    let restored = 0;
+    const seedPlugins = path.join(SEED_DIR, 'plugins');
+    if (fs.existsSync(seedPlugins)) {
+      for (const ent of fs.readdirSync(seedPlugins, { withFileTypes: true })) {
+        if (!ent.isDirectory()) continue;
+        const target = path.join(PLUGIN_DIR, ent.name);
+        fs.rmSync(target, { recursive: true, force: true });
+        copyDir(path.join(seedPlugins, ent.name), target);
+        restored++;
+      }
+    }
+    for (const [sub, dir] of [['rules', RULE_DIR], ['portals', PORTAL_DIR]] as const) {
+      const src = path.join(SEED_DIR, sub);
+      if (!fs.existsSync(src)) continue;
+      fs.mkdirSync(dir, { recursive: true });
+      for (const name of fs.readdirSync(src).filter((f) => f.endsWith('.json'))) {
+        fs.copyFileSync(path.join(src, name), path.join(dir, name));
+        restored++;
+      }
+    }
+    this.reloadAll();
+    return { restored };
   }
 
   async openLogin(sourceId: string): Promise<{ opened: boolean; message: string }> {

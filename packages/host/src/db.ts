@@ -19,6 +19,7 @@ export interface DownloadRecord {
   error: string | null;
   filePath: string | null;
   libraryId: string | null;
+  directUrl: string | null;
   createdAt: number;
   updatedAt: number;
 }
@@ -56,6 +57,7 @@ export interface CreateDownloadInput {
   authors: string[];
   format: string;
   license: string;
+  directUrl?: string | null;
 }
 
 export interface CreateLibraryInput {
@@ -95,6 +97,7 @@ function rowToDownload(row: Record<string, unknown>): DownloadRecord {
     error: row.error === null || row.error === undefined ? null : String(row.error),
     filePath: row.file_path === null || row.file_path === undefined ? null : String(row.file_path),
     libraryId: row.library_id === null || row.library_id === undefined ? null : String(row.library_id),
+    directUrl: row.direct_url === null || row.direct_url === undefined ? null : String(row.direct_url),
     createdAt: Number(row.created_at),
     updatedAt: Number(row.updated_at),
   };
@@ -147,6 +150,7 @@ export class AppDb {
         error TEXT,
         file_path TEXT,
         library_id TEXT,
+        direct_url TEXT,
         created_at INTEGER NOT NULL,
         updated_at INTEGER NOT NULL
       );
@@ -166,14 +170,18 @@ export class AppDb {
         updated_at INTEGER NOT NULL
       );
     `);
+    const downloadCols = this.db.prepare('PRAGMA table_info(downloads)').all() as Array<{ name?: string }>;
+    if (!downloadCols.some((c) => c.name === 'direct_url')) {
+      this.db.exec('ALTER TABLE downloads ADD COLUMN direct_url TEXT');
+    }
   }
 
   createDownload(input: CreateDownloadInput): DownloadRecord {
     const now = Date.now();
     this.db
       .prepare(
-        `INSERT INTO downloads (id, source_id, book_id, title, authors, format, license, status, bytes, created_at, updated_at)
-         VALUES (?, ?, ?, ?, ?, ?, ?, 'queued', 0, ?, ?)`,
+        `INSERT INTO downloads (id, source_id, book_id, title, authors, format, license, status, bytes, direct_url, created_at, updated_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, 'queued', 0, ?, ?, ?)`,
       )
       .run(
         input.id,
@@ -183,6 +191,7 @@ export class AppDb {
         JSON.stringify(input.authors ?? []),
         input.format,
         input.license,
+        input.directUrl ?? null,
         now,
         now,
       );
