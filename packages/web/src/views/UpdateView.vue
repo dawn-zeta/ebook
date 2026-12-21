@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { onMounted, ref } from 'vue';
+import { computed, onMounted, ref } from 'vue';
 import { api, errorMessage, formatBytes, formatTime, type UpdateInfo } from '../api';
 
 interface TauriInternals {
@@ -9,6 +9,7 @@ interface TauriInternals {
 const info = ref<UpdateInfo | null>(null);
 const loading = ref(false);
 const error = ref('');
+const isAndroid = computed(() => info.value?.platform === 'android');
 
 async function openExternal(url: string) {
   const tauri = (window as unknown as { __TAURI_INTERNALS__?: TauriInternals }).__TAURI_INTERNALS__;
@@ -46,7 +47,7 @@ onMounted(() => void check(false));
       <div>
         <h1>检查更新</h1>
         <div class="sub">
-          从 GitHub Releases 获取最新版本与 Windows 安装包。当前版本
+          从 GitHub Releases 获取最新版本与{{ isAndroid ? ' Android 安装包' : ' Windows 安装包' }}。当前版本
           <strong>v{{ info?.currentVersion || '…' }}</strong>，仓库
           <a
             v-if="info"
@@ -110,7 +111,7 @@ onMounted(() => void check(false));
             target="_blank"
             rel="noopener noreferrer"
             @click.prevent="openExternal(info.asset!.downloadUrl)"
-          >下载 Windows 安装包<span v-if="info.asset.size">（{{ formatBytes(info.asset.size) }}）</span></a>
+          >下载{{ isAndroid ? ' Android 安装包' : ' Windows 安装包' }}<span v-if="info.asset.size">（{{ formatBytes(info.asset.size) }}）</span></a>
           <a
             class="btn"
             :class="{ 'btn-primary': !info.asset }"
@@ -121,9 +122,11 @@ onMounted(() => void check(false));
           >打开发布页面</a>
         </div>
         <div v-if="info.asset" class="small muted">
-          文件名：<span class="mono">{{ info.asset.name }}</span> · 点击后由系统浏览器打开 GitHub 下载链接，下载完成后运行安装包即可覆盖升级，本地配置与已下载的图书会保留。
+          文件名：<span class="mono">{{ info.asset.name }}</span> ·
+          <template v-if="isAndroid">点击后由系统浏览器打开 GitHub 下载链接，下载 APK 后安装即可升级，本地书源、配置与已下载的图书会保留。</template>
+          <template v-else>点击后由系统浏览器打开 GitHub 下载链接，下载完成后运行安装包即可覆盖升级，本地配置与已下载的图书会保留。</template>
         </div>
-        <div v-else class="info-box small">该发布暂未附带可用的 Windows 安装包，可打开发布页面查看详情。</div>
+        <div v-else class="info-box small">该发布暂未附带可用的{{ isAndroid ? ' Android 安装包' : ' Windows 安装包' }}，可打开发布页面查看详情。</div>
         <div v-if="info.notes" class="notes-box">
           <div class="label">更新内容</div>
           <pre class="release-notes">{{ info.notes }}</pre>
@@ -158,8 +161,9 @@ onMounted(() => void check(false));
       <ul>
         <li>检查更新由本地宿主请求 GitHub 公共接口 <span class="mono">/repos/{{ info?.repo || 'dawn-zeta/ebook' }}/releases/latest</span>，无需登录，也不会上传任何本地数据。</li>
         <li>结果在宿主机内存中缓存 5 分钟；点击「检查更新」会忽略缓存重新查询。</li>
-        <li>如访问 GitHub 较慢或失败，可在「请求策略」中配置代理后重试；桌面版点击下载会调用系统浏览器打开安装包链接。</li>
-        <li>新版本安装包为 Windows x64 安装程序（NSIS），覆盖安装后本地书源、阅读进度与下载的图书保持不变。</li>
+        <li>如访问 GitHub 较慢或失败，可在「请求策略」中配置代理后重试；点击下载会调用系统浏览器打开对应的安装包链接。</li>
+        <li v-if="isAndroid">新的 Android 安装包为 APK，安装升级后本地书源、阅读进度与下载的图书保持不变。</li>
+        <li v-else>新版本安装包为 Windows x64 安装程序（NSIS），覆盖安装后本地书源、阅读进度与下载的图书保持不变。</li>
       </ul>
     </section>
   </div>

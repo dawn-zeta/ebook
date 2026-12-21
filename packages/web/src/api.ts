@@ -259,6 +259,7 @@ export interface UpdateAsset {
 
 export interface UpdateInfo {
   repo: string;
+  platform?: string;
   currentVersion: string;
   latestVersion: string;
   updateAvailable: boolean;
