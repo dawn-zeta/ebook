@@ -10,8 +10,8 @@ android {
         applicationId = "com.ebook.android"
         minSdk = 26
         targetSdk = 36
-        versionCode = 2
-        versionName = "0.1.3"
+        versionCode = 3
+        versionName = "0.1.4"
     }
 
     buildFeatures {

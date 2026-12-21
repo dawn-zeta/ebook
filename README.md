@@ -28,7 +28,7 @@
 
 ### 方式一：Windows 桌面版（推荐）
 
-到 [GitHub Releases](https://github.com/dawn-zeta/ebook/releases/latest) 下载最新安装包（当前 `EBook_0.1.3_x64-setup.exe`，约 35 MB），双击安装即可，简体中文、按当前用户安装、无需管理员权限。
+到 [GitHub Releases](https://github.com/dawn-zeta/ebook/releases/latest) 下载最新安装包（当前 `EBook_0.1.4_x64-setup.exe`，约 35 MB），双击安装即可，简体中文、按当前用户安装、无需管理员权限。
 
 - 桌面端数据位置：`%LOCALAPPDATA%\com.ebook.desktop\data`（启动时同步随包内置书源：首次安装或升级会整体复制种子；之后按内容哈希增量更新——用户未改动过的内置文件随新版本自动更新，编辑/替换过的文件不覆盖，主动删除的书源不复活；页面顶部「恢复内置书源」可整体找回），日志在 `%LOCALAPPDATA%\com.ebook.desktop\logs\host.log`，下载的电子书在 `%USERPROFILE%\Downloads\EBook`。
 - 应用内「检查更新」页会自动查询最新版本；点击下载后由系统浏览器打开安装包链接，覆盖安装不会丢失本地配置与图书。
