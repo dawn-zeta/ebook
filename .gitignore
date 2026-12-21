@@ -6,7 +6,9 @@ data/sessions/
 data/profiles/
 data/sources-state.json
 data/policy.json
+data/browser.json
 data/backups/
+data/custom/
 packages/desktop/src-tauri/target/
 packages/desktop/src-tauri/resources/
 packages/desktop/src-tauri/gen/

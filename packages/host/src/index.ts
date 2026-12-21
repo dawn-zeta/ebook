@@ -9,6 +9,7 @@ import { HttpClient } from './http-client.ts';
 import { SessionStore } from './session-store.ts';
 import { BrowserManager } from './browser-manager.ts';
 import { SourceRegistry } from './registry.ts';
+import { validateCustomSource } from './custom-sources.ts';
 import { Downloader, resolveDownloadFilePath } from './downloader.ts';
 import { loadPolicy, savePolicy, type Policy } from './policy.ts';
 import { exportBackup, parseBackup } from './backup.ts';
@@ -192,6 +193,49 @@ async function main(): Promise<void> {
     activeWindow: registry.activeWindow(),
   }));
 
+  app.get('/api/custom-sources', async () => ({
+    sources: registry.list().filter((s) => s.custom),
+  }));
+
+  app.get('/api/custom-sources/:id', async (request) => {
+    const { id } = request.params as { id: string };
+    return { source: registry.getCustomSourceDefinition(id) };
+  });
+
+  app.post('/api/custom-sources/validate', async (request) => {
+    const body = bodyAs<{ definition?: unknown }>(request);
+    const result = validateCustomSource(body.definition);
+    return {
+      valid: result.errors.length === 0,
+      errors: result.errors,
+      summary: result.spec
+        ? {
+            id: result.spec.id,
+            name: result.spec.name,
+            type: result.kind,
+            version: result.spec.version,
+            domains: result.spec.domains ?? [],
+          }
+        : null,
+    };
+  });
+
+  app.post('/api/custom-sources/test', async (request) => {
+    const body = bodyAs<{ definition?: unknown; keyword?: string }>(request);
+    return registry.testCustomSource(body.definition, String(body.keyword ?? ''));
+  });
+
+  app.post('/api/custom-sources', async (request) => {
+    const body = bodyAs<{ definition?: unknown; originalId?: string | null }>(request);
+    const originalId = typeof body.originalId === 'string' && body.originalId.trim() ? body.originalId.trim() : null;
+    return { source: await registry.saveCustomSource(originalId, body.definition) };
+  });
+
+  app.delete('/api/custom-sources/:id', async (request) => {
+    const { id } = request.params as { id: string };
+    return registry.removeCustomSource(id);
+  });
+
   app.post('/api/sources/:id/enable', async (request) => {
     const { id } = request.params as { id: string };
     return { source: registry.setEnabled(id, true) };
@@ -260,6 +304,25 @@ async function main(): Promise<void> {
     const result = await registry.openReader(id, String(body.url ?? ''));
     return { ...result, activeWindow: registry.activeWindow() };
   });
+
+  app.post('/api/sources/:id/online-read', async (request) => {
+    const { id } = request.params as { id: string };
+    const body = bodyAs<{ url: string; refresh?: boolean }>(request);
+    const page = await registry.readOnline(id, String(body.url ?? ''), Boolean(body.refresh));
+    return { page };
+  });
+
+  app.get('/api/browser/status', async () => ({ browser: browser.availability() }));
+
+  app.put('/api/browser/config', async (request) => {
+    const body = bodyAs<{ executablePath?: unknown }>(request);
+    if (typeof body.executablePath !== 'string') {
+      throw new SourceError('NOT_CONFIGURED', 'executablePath 必须是字符串（传空字符串可清除自定义路径）');
+    }
+    return { browser: browser.setCustomPath(body.executablePath) };
+  });
+
+  app.post('/api/browser/refresh', async () => ({ browser: browser.refresh() }));
 
   app.post('/api/browser/close', async () => {
     await registry.closeVisibleWindow();

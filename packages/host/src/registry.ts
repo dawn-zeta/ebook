@@ -2,12 +2,14 @@ import fs from 'node:fs';
 import path from 'node:path';
 import type { AuthConfig, Book, LicenseCode, SearchPage, SessionCheck, SourceManifest, SourceType } from '../../sdk/src/index.ts';
 import type { BrowserManager } from './browser-manager.ts';
-import { PLUGIN_DIR, PORTAL_TIMEOUT_MS, RULE_DIR, SOURCE_TIMEOUT_MS, STATE_PATH } from './config.ts';
+import { CUSTOM_DIR, PLUGIN_DIR, PORTAL_DIR, PORTAL_TIMEOUT_MS, RULE_DIR, SOURCE_TIMEOUT_MS, STATE_PATH } from './config.ts';
+import { validateCustomSource, type CustomSourceKind, type CustomSourceSpec } from './custom-sources.ts';
 import { SourceError, toSourceError } from './errors.ts';
 import type { HttpClient } from './http-client.ts';
+import { ONLINE_READ_TIMEOUT_MS, readOnlinePage, type OnlineReadResult } from './online-reader.ts';
 import { PluginRuntime } from './plugin-runner.ts';
-import { loadPortalSpecs, PortalRuntime } from './portal-source.ts';
-import { RuleRuntime, validateRuleSpec } from './rule-source.ts';
+import { loadPortalSpecs, PortalRuntime, type PortalSpec } from './portal-source.ts';
+import { RuleRuntime, validateRuleSpec, type RuleSpec } from './rule-source.ts';
 import type { SessionStore } from './session-store.ts';
 import type { SourceRuntime } from './source-types.ts';
 
@@ -36,6 +38,8 @@ export interface SourceStatus {
   domains: string[];
   experimental: boolean;
   enabled: boolean;
+  custom: boolean;
+  requiresBrowser: boolean;
   auth?: AuthConfig;
   canBrowserLogin: boolean;
   canImportCookie: boolean;
@@ -79,12 +83,22 @@ export interface SourceSearchOutcome {
   books: Book[];
 }
 
+export interface CustomSourceTestResult {
+  keyword: string;
+  count: number;
+  total?: number;
+  hasMore: boolean;
+  elapsedMs: number;
+  books: Book[];
+}
+
 interface BuiltSource {
   id: string;
   kind: SourceType;
   file: string;
   runtime: SourceRuntime | null;
   errors: string[];
+  custom: boolean;
 }
 
 interface SourceEntry {
@@ -95,6 +109,7 @@ interface SourceEntry {
   errors: string[];
   enabled: boolean;
   logs: string[];
+  custom: boolean;
   sessionCache?: { at: number; result: SessionCheck };
 }
 
@@ -166,6 +181,7 @@ export class SourceRegistry {
       errors: b.errors,
       enabled: this.state[b.id]?.enabled !== false,
       logs: [],
+      custom: b.custom,
     }));
     this.checkDuplicateIds();
   }
@@ -203,7 +219,7 @@ export class SourceRegistry {
   }
 
   private discover(): BuiltSource[] {
-    return [...this.loadPlugins(), ...this.loadRules(), ...this.loadPortals()];
+    return [...this.loadPlugins(), ...this.loadRules(), ...this.loadPortals(), ...this.loadCustomSources()];
   }
 
   private loadPlugins(): BuiltSource[] {
@@ -214,14 +230,14 @@ export class SourceRegistry {
       if (!fs.statSync(dir).isDirectory()) continue;
       const manifestFile = path.join(dir, 'manifest.json');
       if (!fs.existsSync(manifestFile)) {
-        out.push({ id: name, kind: 'plugin', file: dir, runtime: null, errors: ['缺少 manifest.json'] });
+        out.push({ id: name, kind: 'plugin', file: dir, runtime: null, errors: ['缺少 manifest.json'], custom: false });
         continue;
       }
       try {
         const raw = JSON.parse(fs.readFileSync(manifestFile, 'utf8')) as unknown;
         const { manifest, errors } = validatePluginManifest(raw, dir);
         if (!manifest) {
-          out.push({ id: name, kind: 'plugin', file: dir, runtime: null, errors });
+          out.push({ id: name, kind: 'plugin', file: dir, runtime: null, errors, custom: false });
           continue;
         }
         out.push({
@@ -230,9 +246,17 @@ export class SourceRegistry {
           file: dir,
           runtime: new PluginRuntime(manifest, dir, this.http),
           errors: [],
+          custom: false,
         });
       } catch (err) {
-        out.push({ id: name, kind: 'plugin', file: dir, runtime: null, errors: [`manifest.json 解析失败：${(err as Error).message}`] });
+        out.push({
+          id: name,
+          kind: 'plugin',
+          file: dir,
+          runtime: null,
+          errors: [`manifest.json 解析失败：${(err as Error).message}`],
+          custom: false,
+        });
       }
     }
     return out;
@@ -248,12 +272,12 @@ export class SourceRegistry {
         const raw = JSON.parse(fs.readFileSync(file, 'utf8')) as unknown;
         const { spec, errors } = validateRuleSpec(raw);
         if (!spec) {
-          out.push({ id: fallbackId, kind: 'rule', file, runtime: null, errors });
+          out.push({ id: fallbackId, kind: 'rule', file, runtime: null, errors, custom: false });
           continue;
         }
-        out.push({ id: spec.id, kind: 'rule', file, runtime: new RuleRuntime(spec, this.http), errors: [] });
+        out.push({ id: spec.id, kind: 'rule', file, runtime: new RuleRuntime(spec, this.http), errors: [], custom: false });
       } catch (err) {
-        out.push({ id: fallbackId, kind: 'rule', file, runtime: null, errors: [`JSON 解析失败：${(err as Error).message}`] });
+        out.push({ id: fallbackId, kind: 'rule', file, runtime: null, errors: [`JSON 解析失败：${(err as Error).message}`], custom: false });
       }
     }
     return out;
@@ -262,7 +286,7 @@ export class SourceRegistry {
   private loadPortals(): BuiltSource[] {
     return loadPortalSpecs().map(({ file, spec, errors }) => {
       if (!spec) {
-        return { id: path.basename(file, '.json'), kind: 'portal' as const, file, runtime: null, errors };
+        return { id: path.basename(file, '.json'), kind: 'portal' as const, file, runtime: null, errors, custom: false };
       }
       return {
         id: spec.id,
@@ -270,8 +294,42 @@ export class SourceRegistry {
         file,
         runtime: new PortalRuntime(spec, this.browser),
         errors: [],
+        custom: false,
       };
     });
+  }
+
+  private loadCustomSources(): BuiltSource[] {
+    if (!fs.existsSync(CUSTOM_DIR)) return [];
+    const out: BuiltSource[] = [];
+    for (const name of fs.readdirSync(CUSTOM_DIR).filter((f) => f.endsWith('.json')).sort()) {
+      const file = path.join(CUSTOM_DIR, name);
+      const fallbackId = name.replace(/\.json$/, '');
+      try {
+        const raw = JSON.parse(fs.readFileSync(file, 'utf8')) as unknown;
+        const { spec, kind, errors } = validateCustomSource(raw);
+        if (!spec || !kind) {
+          const rawType = raw && typeof raw === 'object' ? (raw as { type?: unknown }).type : undefined;
+          out.push({ id: fallbackId, kind: rawType === 'portal' ? 'portal' : 'rule', file, runtime: null, errors, custom: true });
+          continue;
+        }
+        out.push({ id: spec.id, kind, file, runtime: this.buildCustomRuntime(spec, kind), errors: [], custom: true });
+      } catch (err) {
+        out.push({
+          id: fallbackId,
+          kind: 'rule',
+          file,
+          runtime: null,
+          errors: [`JSON 解析失败：${(err as Error).message}`],
+          custom: true,
+        });
+      }
+    }
+    return out;
+  }
+
+  private buildCustomRuntime(spec: CustomSourceSpec, kind: CustomSourceKind): SourceRuntime {
+    return kind === 'rule' ? new RuleRuntime(spec as RuleSpec, this.http) : new PortalRuntime(spec as PortalSpec, this.browser);
   }
 
   private getEntry(sourceId: string): SourceEntry {
@@ -403,6 +461,8 @@ export class SourceRegistry {
         domains: manifest?.domains ?? [],
         experimental: Boolean(manifest?.experimental),
         enabled: entry.enabled,
+        custom: entry.custom,
+        requiresBrowser: entry.kind === 'portal',
         auth,
         canBrowserLogin: Boolean(manifest?.auth?.loginUrl) && manifest?.auth?.type === 'browser-session',
         canImportCookie: Boolean(auth && (auth.type === 'cookie' || auth.type === 'browser-session')),
@@ -430,18 +490,22 @@ export class SourceRegistry {
     if (!auth || auth.type === 'none') return { loggedIn: true, message: '无需登录' };
     if (auth.type === 'browser-session') {
       const required = auth.requiredCookies ?? [];
+      const browserReady = this.browser.availability().available;
+      const loginHint = browserReady
+        ? '请点击“打开登录窗口”并完成登录'
+        : '当前未检测到可用浏览器，无法打开登录窗口；请先在“书源与登录”页配置浏览器路径或安装任意 Chromium 内核浏览器';
       if (required.length > 0) {
         const names = new Set(this.sessions.cookieNames(sourceId));
         const missing = required.filter((n) => !names.has(n));
         if (missing.length > 0) {
-          return { loggedIn: false, message: `缺少登录 Cookie：${missing.join('、')}。请点击“打开登录窗口”并完成登录` };
+          return { loggedIn: false, message: `缺少登录 Cookie：${missing.join('、')}。${loginHint}` };
         }
         return { loggedIn: true, message: '已检测到登录 Cookie' };
       }
       if (this.sessions.hasAnySession(sourceId)) {
         return { loggedIn: true, message: '已同步会话 Cookie（实际登录状态以官网页面为准）' };
       }
-      return { loggedIn: false, message: '尚未登录，请点击“打开登录窗口”完成登录' };
+      return { loggedIn: false, message: `尚未登录，${loginHint}` };
     }
     if (auth.type === 'token') {
       return this.sessions.getToken(sourceId)
@@ -524,6 +588,10 @@ export class SourceRegistry {
     const cooldown = this.http.getCooldown(entry.id);
     if (cooldown.active) {
       return fail('cooldown', cooldown.reason || '该源处于冷却中，稍后再试');
+    }
+    if (entry.kind === 'portal') {
+      const avail = this.browser.availability();
+      if (!avail.available) return fail('skipped', `浏览器不可用：${avail.message}`);
     }
     const manifest = entry.runtime.manifest;
     const timeoutMs = manifest.timeoutMs ?? (entry.kind === 'portal' ? PORTAL_TIMEOUT_MS : SOURCE_TIMEOUT_MS);
@@ -610,9 +678,152 @@ export class SourceRegistry {
     old.sessionCache = undefined;
     old.kind = built.kind;
     old.file = built.file;
+    old.custom = built.custom;
     old.logs = [];
     this.recordLog(sourceId, '书源已重新加载');
     return this.statusOf(sourceId);
+  }
+
+  private clearBookCacheFor(sourceId: string): void {
+    for (const key of [...this.bookCache.keys()]) {
+      if (this.bookCache.get(key)?.sourceId === sourceId) this.bookCache.delete(key);
+    }
+  }
+
+  private customFileFor(id: string): string {
+    return path.join(CUSTOM_DIR, `${id}.json`);
+  }
+
+  async saveCustomSource(originalId: string | null, rawDefinition: unknown): Promise<SourceStatus> {
+    const { spec, kind, errors } = validateCustomSource(rawDefinition);
+    if (!spec || !kind) throw new SourceError('NOT_CONFIGURED', errors.join('；') || '书源定义无效');
+    const newId = spec.id;
+    let old: SourceEntry | undefined;
+    if (originalId) {
+      old = this.getEntry(originalId);
+      if (!old.custom) throw new SourceError('UNSUPPORTED', '只能编辑自定义书源');
+    }
+    const conflict = this.entries.find((e) => e.id === newId && e !== old);
+    if (conflict) throw new SourceError('NOT_CONFIGURED', `书源 ID 已存在：${newId}（请更换 id）`);
+    const newFile = this.customFileFor(newId);
+    const sameFile = Boolean(old && path.resolve(old.file) === path.resolve(newFile));
+    if (!sameFile && fs.existsSync(newFile)) {
+      throw new SourceError('NOT_CONFIGURED', `自定义书源文件已存在：custom/${newId}.json`);
+    }
+    fs.mkdirSync(CUSTOM_DIR, { recursive: true });
+    const definition = { ...(spec as unknown as Record<string, unknown>) };
+    fs.writeFileSync(newFile, `${JSON.stringify(definition, null, 2)}\n`, 'utf8');
+    const runtime = this.buildCustomRuntime(spec, kind);
+    if (old) {
+      const oldId = old.id;
+      const oldFile = old.file;
+      old.runtime?.dispose?.();
+      old.id = newId;
+      old.kind = kind;
+      old.file = newFile;
+      old.runtime = runtime;
+      old.errors = [];
+      old.custom = true;
+      old.sessionCache = undefined;
+      this.clearBookCacheFor(newId);
+      if (!sameFile) {
+        try {
+          fs.unlinkSync(oldFile);
+        } catch {
+          // 旧文件可能已被手动移除
+        }
+        this.clearBookCacheFor(oldId);
+        this.sessions.clear(oldId);
+        this.http.clearCooldown(oldId);
+        try {
+          await fs.promises.rm(this.browser.profileDirFor(oldId), { recursive: true, force: true });
+        } catch {
+          // 浏览器 profile 可能被短暂占用，忽略清理失败
+        }
+      }
+      this.saveState();
+      this.recordLog(newId, oldId === newId ? '自定义书源已更新' : `自定义书源已重命名：${oldId} → ${newId}`);
+    } else {
+      this.entries.push({
+        id: newId,
+        kind,
+        file: newFile,
+        runtime,
+        errors: [],
+        enabled: this.state[newId]?.enabled !== false,
+        logs: [],
+        custom: true,
+      });
+      this.saveState();
+      this.recordLog(newId, '已创建自定义书源');
+    }
+    return this.statusOf(newId);
+  }
+
+  getCustomSourceDefinition(sourceId: string): { id: string; type: CustomSourceKind; definition: Record<string, unknown> } {
+    const entry = this.getEntry(sourceId);
+    if (!entry.custom) throw new SourceError('UNSUPPORTED', '只能编辑自定义书源');
+    let raw: unknown;
+    try {
+      raw = JSON.parse(fs.readFileSync(entry.file, 'utf8')) as unknown;
+    } catch (err) {
+      throw new SourceError('NOT_CONFIGURED', `读取自定义书源文件失败：${(err as Error).message}`);
+    }
+    if (!raw || typeof raw !== 'object' || Array.isArray(raw)) {
+      throw new SourceError('PARSE', '自定义书源文件不是 JSON 对象');
+    }
+    return { id: entry.id, type: entry.kind === 'portal' ? 'portal' : 'rule', definition: raw as Record<string, unknown> };
+  }
+
+  async testCustomSource(rawDefinition: unknown, keyword: string): Promise<CustomSourceTestResult> {
+    const { spec, kind, errors } = validateCustomSource(rawDefinition);
+    if (!spec || !kind) throw new SourceError('NOT_CONFIGURED', errors.join('；') || '书源定义无效');
+    const kw = String(keyword ?? '').trim();
+    if (!kw) throw new SourceError('NOT_CONFIGURED', '请输入测试搜索关键词');
+    if (kw.length > 100) throw new SourceError('NOT_CONFIGURED', '测试关键词过长');
+    const runtime = this.buildCustomRuntime(spec, kind);
+    const timeoutMs = spec.timeoutMs ?? (kind === 'portal' ? PORTAL_TIMEOUT_MS : SOURCE_TIMEOUT_MS);
+    const started = Date.now();
+    try {
+      const res = await withTimeout(runtime.search({ keyword: kw, page: 1 }), timeoutMs, spec.name);
+      const books = Array.isArray(res.books) ? res.books.filter((b) => b && b.id && b.title) : [];
+      const out: CustomSourceTestResult = {
+        keyword: kw,
+        count: books.length,
+        hasMore: Boolean(res.hasMore),
+        elapsedMs: Date.now() - started,
+        books: books.slice(0, 8),
+      };
+      if (typeof res.total === 'number') out.total = res.total;
+      return out;
+    } finally {
+      runtime.dispose?.();
+    }
+  }
+
+  async removeCustomSource(sourceId: string): Promise<{ deleted: boolean; id: string }> {
+    const entry = this.getEntry(sourceId);
+    if (!entry.custom) throw new SourceError('UNSUPPORTED', '只能删除自定义书源');
+    await this.browser.closeVisibleWindow(sourceId);
+    entry.runtime?.dispose?.();
+    try {
+      const resolved = path.resolve(entry.file);
+      const base = `${path.resolve(CUSTOM_DIR)}${path.sep}`;
+      if (resolved.startsWith(base) && fs.existsSync(resolved)) fs.unlinkSync(resolved);
+    } catch {
+      // 文件删除失败不阻塞移除书源
+    }
+    this.entries = this.entries.filter((e) => e !== entry);
+    this.clearBookCacheFor(sourceId);
+    this.sessions.clear(sourceId);
+    this.http.clearCooldown(sourceId);
+    try {
+      await fs.promises.rm(this.browser.profileDirFor(sourceId), { recursive: true, force: true });
+    } catch {
+      // 浏览器 profile 可能被短暂占用，忽略清理失败
+    }
+    this.saveState();
+    return { deleted: true, id: sourceId };
   }
 
   async openLogin(sourceId: string): Promise<{ opened: boolean; message: string }> {
@@ -706,6 +917,18 @@ export class SourceRegistry {
     const rt = this.requireRuntime(entry);
     const res = await this.browser.openReader(rt.manifest, url);
     this.recordLog(sourceId, `已打开官方阅读页：${url}`);
+    return res;
+  }
+
+  async readOnline(sourceId: string, url: string, refresh = false): Promise<OnlineReadResult> {
+    const entry = this.getEntry(sourceId);
+    const rt = this.requireRuntime(entry);
+    const res = await withTimeout(
+      readOnlinePage({ http: this.http, browser: this.browser }, rt.manifest, url, { refresh }),
+      ONLINE_READ_TIMEOUT_MS,
+      rt.manifest.name,
+    );
+    this.recordLog(sourceId, `应用内在线阅读：${res.url}`);
     return res;
   }
 

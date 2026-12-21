@@ -65,11 +65,19 @@ const STATUS_LABEL: Record<SourceSearchStatus['status'], string> = {
   error: '失败',
 };
 
-function statusLabel(status: SourceChip['status']): string {
-  return status === 'pending' ? '检索中' : STATUS_LABEL[status];
+function skippedLabel(message?: string): string {
+  if (message?.includes('禁用')) return '已停用';
+  if (message?.includes('浏览器')) return '缺浏览器';
+  return '需官网';
 }
 
-function statusClass(status: SourceChip['status']): string {
+function statusLabel(status: SourceChip['status'], message?: string): string {
+  if (status === 'pending') return '检索中';
+  if (status === 'skipped') return skippedLabel(message);
+  return STATUS_LABEL[status];
+}
+
+function statusClass(status: SourceChip['status'], message?: string): string {
   switch (status) {
     case 'ok':
       return 'badge-ok';
@@ -78,7 +86,7 @@ function statusClass(status: SourceChip['status']): string {
     case 'pending':
       return 'badge-pending';
     case 'skipped':
-      return 'badge-muted';
+      return message?.includes('浏览器') ? 'badge-warn' : 'badge-muted';
     case 'login-required':
       return 'badge-warn';
     case 'timeout':
@@ -93,13 +101,13 @@ function statusClass(status: SourceChip['status']): string {
 function chipText(s: SourceChip): string {
   if (s.status === 'pending') return '检索中…';
   if (s.status === 'ok') return `${s.count} 条`;
-  if (s.status === 'skipped') return s.message?.includes('禁用') ? '已停用' : '需官网';
+  if (s.status === 'skipped') return skippedLabel(s.message);
   return STATUS_LABEL[s.status];
 }
 
 function chipTitle(s: SourceChip): string {
   if (s.status === 'pending') return `${s.name}：正在检索`;
-  return `${s.name}：${STATUS_LABEL[s.status]}${s.message ? ' · ' + s.message : ''}（${s.elapsedMs ?? 0} ms）`;
+  return `${s.name}：${statusLabel(s.status, s.message)}${s.message ? ' · ' + s.message : ''}（${s.elapsedMs ?? 0} ms）`;
 }
 
 function licenseClass(license: LicenseCode): string {
@@ -124,8 +132,8 @@ function canBrowserLogin(sourceId: string): boolean {
   return Boolean(sourceMap.value[sourceId]?.canBrowserLogin);
 }
 
-function isPortalBook(book: Book): boolean {
-  return Boolean(book.portal || book.onlineReadUrl);
+function readUrl(book: Book): string {
+  return book.onlineReadUrl || book.links[0]?.url || '';
 }
 
 const notableSources = computed(() =>
@@ -276,25 +284,12 @@ async function downloadBook(book: Book, opt: DownloadOption) {
   }
 }
 
-async function openPortal(book: Book) {
-  const key = `portal|${book.id}`;
-  busyPortal.value = key;
-  portalError.value = { ...portalError.value, [book.id]: '' };
-  const url = book.onlineReadUrl || book.links[0]?.url || '';
-  try {
-    const data = await api<{ opened: boolean; message?: string }>(`/api/sources/${encodeURIComponent(book.sourceId)}/open-reader`, {
-      method: 'POST',
-      body: { url },
-    });
-    portalFeedback.value = {
-      ...portalFeedback.value,
-      [book.id]: data.message || '已打开官方阅读窗口，请在浏览器窗口中查看（如未登录请先登录）。',
-    };
-  } catch (err) {
-    portalError.value = { ...portalError.value, [book.id]: `打开失败：${errorMessage(err)}` };
-  } finally {
-    busyPortal.value = '';
-  }
+function readOnline(book: Book) {
+  const url = readUrl(book);
+  if (!url) return;
+  const query: Record<string, string> = { source: book.sourceId, url, title: book.title };
+  if (book.authors?.length) query.authors = book.authors.join(' / ');
+  void router.push({ path: '/online-read', query });
 }
 
 async function openLogin(book: Book) {
@@ -357,7 +352,7 @@ onBeforeUnmount(() => {
       <div>
         <h1>搜索图书</h1>
         <div class="sub">
-          聚合公版、开放获取与国内官网/图书馆入口。带有下载选项的图书可直接下载；其余来源提供官网阅读或登录入口。
+          聚合公版、开放获取与国内官网/图书馆入口。带有下载选项的图书可直接下载；其余来源可直接在应用内在线阅读官网页面，需要登录的站点可打开官网登录。
         </div>
       </div>
     </div>
@@ -384,7 +379,7 @@ onBeforeUnmount(() => {
           v-for="s in sourceChips"
           :key="s.sourceId"
           class="badge"
-          :class="statusClass(s.status)"
+          :class="statusClass(s.status, s.message)"
           :title="chipTitle(s)"
         >
           {{ s.name }} · {{ chipText(s) }}
@@ -393,7 +388,7 @@ onBeforeUnmount(() => {
 
       <div v-if="notableSources.length" class="source-notes">
         <div v-for="s in notableSources" :key="s.sourceId" class="small muted">
-          <strong>{{ s.name }}</strong>（{{ statusLabel(s.status) }}）：{{ s.message || '无详细信息' }}
+          <strong>{{ s.name }}</strong>（{{ statusLabel(s.status, s.message) }}）：{{ s.message || '无详细信息' }}
         </div>
       </div>
 
@@ -459,13 +454,13 @@ onBeforeUnmount(() => {
               </template>
 
               <button
-                v-if="isPortalBook(book)"
+                v-if="readUrl(book)"
                 class="btn btn-sm"
                 :class="{ 'btn-primary': !book.downloads.length }"
-                :disabled="busyPortal === `portal|${book.id}`"
-                @click="openPortal(book)"
+                title="在应用内直接阅读官网页面，无需打开浏览器"
+                @click="readOnline(book)"
               >
-                {{ busyPortal === `portal|${book.id}` ? '打开中…' : '在线阅读（打开官网）' }}
+                在线阅读
               </button>
               <button
                 v-if="canBrowserLogin(book.sourceId)"
@@ -500,9 +495,9 @@ onBeforeUnmount(() => {
 
     <div v-else class="card empty">
       <h3>开始搜索</h3>
-      <p>输入关键词后将并行检索所有已启用的书源：带有下载选项的图书可直接下载；国内门户书源提供官网阅读与登录入口。</p>
+      <p>输入关键词后将并行检索所有已启用的书源：带有下载选项的图书可直接下载；带官网阅读链接的图书可直接在应用内在线阅读。</p>
       <p class="small" style="margin-top: 8px">
-        下载文件大小上限约 512 MB；门户型书源需要系统 Edge/Chrome，首次检索会稍慢。
+        下载文件大小上限约 512 MB；门户型书源需要本机任意 Chromium 内核浏览器（如 Edge、Chrome、360、QQ、搜狗、夸克等），首次检索会稍慢；未检测到浏览器时会自动跳过并提示。
       </p>
     </div>
   </div>

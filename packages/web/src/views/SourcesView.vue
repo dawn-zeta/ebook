@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { onBeforeUnmount, onMounted, ref } from 'vue';
+import { nextTick, onBeforeUnmount, onMounted, ref } from 'vue';
 import {
   api,
   errorMessage,
@@ -9,13 +9,147 @@ import {
   type ActiveWindow,
   type AuthConfig,
   type BrowserAvailability,
+  type BrowserCandidateInfo,
+  type CustomSourceTestResult,
+  type CustomSourceValidateResult,
   type LicenseCode,
   type SessionInfo,
   type SourceStatus,
 } from '../api';
 
+const RULE_JSON_EXAMPLE = {
+  id: 'my-gutendex',
+  name: '我的 Gutendex 书源',
+  version: '1.0.0',
+  type: 'rule',
+  description: '示例：古登堡公开 JSON 接口（请按需修改）',
+  homepage: 'https://www.gutenberg.org/',
+  license: 'public-domain',
+  licenseNote: '示例书源，仅检索公开书目',
+  domains: ['gutendex.com', 'www.gutenberg.org'],
+  rateLimit: { rps: 0.5 },
+  auth: { type: 'none' },
+  search: {
+    url: 'https://gutendex.com/books?search={{keyword}}&page={{page}}',
+    mode: 'json',
+    list: '$.results[*]',
+    total: '$.count',
+    pageSize: 32,
+  },
+  fields: {
+    id: '$.id',
+    title: '$.title',
+    authors: '$.authors',
+    language: '$.languages',
+  },
+  templates: {
+    detail: 'https://www.gutenberg.org/ebooks/{id}',
+    reader: 'https://www.gutenberg.org/ebooks/{id}',
+  },
+};
+
+const RULE_HTML_EXAMPLE = {
+  id: 'my-html-source',
+  name: '我的 HTML 规则书源',
+  version: '1.0.0',
+  type: 'rule',
+  description: '示例：从 HTML 检索页用 CSS 选择器抽取书目（请将地址与选择器改为目标站点）',
+  homepage: 'https://example.com/',
+  license: 'external',
+  domains: ['example.com'],
+  rateLimit: { rps: 0.5 },
+  auth: { type: 'none' },
+  search: {
+    url: 'https://example.com/search?q={{keyword}}&page={{page}}',
+    mode: 'html',
+    list: '.book-item',
+    pageSize: 20,
+  },
+  fields: {
+    id: 'a@href',
+    title: '.title',
+    authors: '.author',
+    cover: 'img@src',
+  },
+  templates: {
+    detail: '{id}',
+    reader: '{id}',
+  },
+};
+
+const PORTAL_EXAMPLE = {
+  id: 'my-portal-source',
+  name: '我的门户书源',
+  version: '1.0.0',
+  type: 'portal',
+  description: '示例：用本机浏览器打开检索页并抽取书目条目（请修改为目标站点）',
+  homepage: 'https://example.com/',
+  license: 'external',
+  domains: ['example.com'],
+  experimental: true,
+  auth: {
+    type: 'browser-session',
+    loginUrl: 'https://example.com/',
+    requiredCookies: [],
+  },
+  search: {
+    url: 'https://example.com/search?q={{keyword}}',
+    waitMs: 2000,
+    resultSelector: '.book-item a[href]',
+    itemSelector: '.book-item',
+    titleSelector: '.title',
+    authorSelector: '.author',
+    coverSelector: 'img',
+    bookIdPattern: '/book/([A-Za-z0-9_-]+)',
+    readerUrl: 'https://example.com/read/{bookId}',
+  },
+};
+
+type EditorTemplateKind = 'rule-json' | 'rule-html' | 'portal';
+
+interface EditorState {
+  open: boolean;
+  originalId: string | null;
+  loadingDefinition: boolean;
+  text: string;
+  baseline: string;
+  validating: boolean;
+  checkOk: boolean | null;
+  checkSummary: string;
+  errors: string[];
+  testKeyword: string;
+  testBusy: boolean;
+  testError: string;
+  testResult: CustomSourceTestResult | null;
+  saving: boolean;
+}
+
+function blankEditor(): EditorState {
+  return {
+    open: false,
+    originalId: null,
+    loadingDefinition: false,
+    text: '',
+    baseline: '',
+    validating: false,
+    checkOk: null,
+    checkSummary: '',
+    errors: [],
+    testKeyword: '',
+    testBusy: false,
+    testError: '',
+    testResult: null,
+    saving: false,
+  };
+}
+
 const sources = ref<SourceStatus[]>([]);
 const browser = ref<BrowserAvailability | null>(null);
+const browserPathDraft = ref('');
+const browserPathTouched = ref(false);
+const browserBusy = ref(false);
+const browserError = ref('');
+const browserNotice = ref('');
 const activeWindow = ref<ActiveWindow | null>(null);
 const loading = ref(true);
 const error = ref('');
@@ -23,7 +157,12 @@ const busy = ref<Record<string, boolean>>({});
 const messages = ref<Record<string, { kind: 'ok' | 'err'; text: string }>>({});
 const cookieDrafts = ref<Record<string, string>>({});
 const tokenDrafts = ref<Record<string, string>>({});
+const editor = ref<EditorState>(blankEditor());
+const editorRef = ref<HTMLElement | null>(null);
+const fileInputRef = ref<HTMLInputElement | null>(null);
+const notice = ref<{ kind: 'ok' | 'err'; text: string } | null>(null);
 let timer: number | undefined;
+let noticeTimer: number | undefined;
 
 function licenseClass(license: LicenseCode): string {
   switch (license) {
@@ -95,6 +234,7 @@ async function load(silent = false) {
     const data = await api<{ sources: SourceStatus[]; browser: BrowserAvailability; activeWindow: ActiveWindow | null }>('/api/sources');
     sources.value = data.sources;
     browser.value = data.browser;
+    if (!browserPathTouched.value) browserPathDraft.value = data.browser.customPath || '';
     activeWindow.value = data.activeWindow;
     if (!silent) error.value = '';
   } catch (err) {
@@ -224,6 +364,346 @@ async function closeVisibleWindow() {
   }
 }
 
+function candidateSourceLabel(source: BrowserCandidateInfo['source']): string {
+  if (source === 'env') return '环境变量';
+  if (source === 'custom') return '自定义路径';
+  return '自动检测';
+}
+
+function onBrowserPathInput() {
+  browserPathTouched.value = true;
+}
+
+function loginDisabledReason(): string {
+  if (!browser.value?.available) return browser.value?.message || '未检测到可用浏览器';
+  if (activeWindow.value) return '当前已有可见窗口，请先完成或关闭';
+  return '';
+}
+
+async function saveBrowserPath(clear = false) {
+  if (browserBusy.value) return;
+  browserBusy.value = true;
+  browserError.value = '';
+  browserNotice.value = '';
+  const raw = clear ? '' : browserPathDraft.value.trim();
+  try {
+    const data = await api<{ browser: BrowserAvailability }>('/api/browser/config', {
+      method: 'PUT',
+      body: { executablePath: raw },
+    });
+    browser.value = data.browser;
+    browserPathTouched.value = false;
+    browserPathDraft.value = data.browser.customPath || '';
+    browserNotice.value = raw ? '已保存自定义浏览器路径并完成检测' : '已清除自定义浏览器路径，恢复自动检测';
+  } catch (err) {
+    browserError.value = errorMessage(err);
+  } finally {
+    browserBusy.value = false;
+    await load(true);
+  }
+}
+
+function saveBrowserPathClick() {
+  void saveBrowserPath(false);
+}
+
+function clearBrowserPath() {
+  void saveBrowserPath(true);
+}
+
+async function refreshBrowser() {
+  if (browserBusy.value) return;
+  browserBusy.value = true;
+  browserError.value = '';
+  browserNotice.value = '';
+  try {
+    const data = await api<{ browser: BrowserAvailability }>('/api/browser/refresh', { method: 'POST' });
+    browser.value = data.browser;
+    browserPathTouched.value = false;
+    browserPathDraft.value = data.browser.customPath || '';
+    browserNotice.value = data.browser.available
+      ? `重新检测完成：检测到 ${data.browser.candidates?.length ?? 0} 个浏览器，当前使用 ${data.browser.name || '浏览器'}`
+      : '重新检测完成：仍未检测到可用浏览器';
+  } catch (err) {
+    browserError.value = errorMessage(err);
+  } finally {
+    browserBusy.value = false;
+    await load(true);
+  }
+}
+
+function showNotice(kind: 'ok' | 'err', text: string) {
+  notice.value = { kind, text };
+  if (noticeTimer) window.clearTimeout(noticeTimer);
+  noticeTimer = window.setTimeout(() => {
+    notice.value = null;
+  }, 6000);
+}
+
+function resetCheck() {
+  editor.value.errors = [];
+  editor.value.checkOk = null;
+  editor.value.checkSummary = '';
+  editor.value.testError = '';
+  editor.value.testResult = null;
+}
+
+async function focusEditor() {
+  await nextTick();
+  editorRef.value?.scrollIntoView({ behavior: 'smooth', block: 'start' });
+}
+
+function openCreate() {
+  const next = blankEditor();
+  next.open = true;
+  next.text = JSON.stringify(RULE_JSON_EXAMPLE, null, 2);
+  next.baseline = next.text;
+  editor.value = next;
+  void focusEditor();
+}
+
+function startCreate() {
+  if (editor.value.open) {
+    if (editor.value.originalId) {
+      if (!window.confirm('当前正在编辑已有自定义书源，切换为新增将放弃未保存的修改，确定继续吗？')) return;
+      openCreate();
+    } else {
+      void focusEditor();
+    }
+    return;
+  }
+  openCreate();
+}
+
+function openEdit(s: SourceStatus) {
+  const next = blankEditor();
+  next.open = true;
+  next.originalId = s.id;
+  next.loadingDefinition = true;
+  editor.value = next;
+  clearMsg(s.id);
+  void focusEditor();
+  void (async () => {
+    try {
+      const data = await api<{ source: { id: string; type: string; definition: Record<string, unknown> } }>(
+        `/api/custom-sources/${encodeURIComponent(s.id)}`,
+      );
+      if (!editor.value.open || editor.value.originalId !== s.id) return;
+      const text = JSON.stringify(data.source.definition, null, 2);
+      editor.value.text = text;
+      editor.value.baseline = text;
+      editor.value.loadingDefinition = false;
+    } catch (err) {
+      if (!editor.value.open || editor.value.originalId !== s.id) return;
+      editor.value = blankEditor();
+      setMsg(s.id, 'err', errorMessage(err));
+    }
+  })();
+}
+
+function closeEditor() {
+  if (editor.value.saving) return;
+  if (editor.value.open && !editor.value.loadingDefinition && editor.value.text.trim() && editor.value.text !== editor.value.baseline) {
+    if (!window.confirm('关闭将放弃当前编辑内容，确定关闭吗？')) return;
+  }
+  editor.value = blankEditor();
+}
+
+function parseEditorJson(): { value?: unknown; error?: string } {
+  const text = editor.value.text.trim();
+  if (!text) return { error: '请填写书源 JSON 定义' };
+  try {
+    return { value: JSON.parse(text) };
+  } catch (err) {
+    return { error: `JSON 语法错误：${(err as Error).message}` };
+  }
+}
+
+async function validateEditor() {
+  resetCheck();
+  const parsed = parseEditorJson();
+  if (parsed.error) {
+    editor.value.errors = [parsed.error];
+    editor.value.checkOk = false;
+    return;
+  }
+  editor.value.validating = true;
+  try {
+    const res = await api<CustomSourceValidateResult>('/api/custom-sources/validate', {
+      method: 'POST',
+      body: { definition: parsed.value },
+    });
+    editor.value.errors = res.errors;
+    editor.value.checkOk = res.valid;
+    if (res.valid && res.summary) {
+      const s = res.summary;
+      const typeLabel = SOURCE_TYPE_LABEL[s.type] || s.type;
+      const domainText = s.domains.length ? `，域名：${s.domains.join(', ')}` : '';
+      editor.value.checkSummary = `校验通过：${typeLabel}书源「${s.name}」（id: ${s.id}${domainText}）`;
+    }
+  } catch (err) {
+    editor.value.errors = [errorMessage(err)];
+    editor.value.checkOk = false;
+  } finally {
+    editor.value.validating = false;
+  }
+}
+
+async function testEditor() {
+  resetCheck();
+  const parsed = parseEditorJson();
+  if (parsed.error) {
+    editor.value.errors = [parsed.error];
+    editor.value.checkOk = false;
+    return;
+  }
+  const keyword = editor.value.testKeyword.trim();
+  if (!keyword) {
+    editor.value.testError = '请先填写测试关键词';
+    return;
+  }
+  editor.value.testBusy = true;
+  try {
+    const res = await api<CustomSourceTestResult>('/api/custom-sources/test', {
+      method: 'POST',
+      body: { definition: parsed.value, keyword },
+    });
+    editor.value.testResult = res;
+  } catch (err) {
+    editor.value.testError = errorMessage(err);
+  } finally {
+    editor.value.testBusy = false;
+  }
+}
+
+async function saveEditor() {
+  resetCheck();
+  const parsed = parseEditorJson();
+  if (parsed.error) {
+    editor.value.errors = [parsed.error];
+    editor.value.checkOk = false;
+    return;
+  }
+  const originalId = editor.value.originalId;
+  editor.value.saving = true;
+  try {
+    const data = await api<{ source: SourceStatus }>('/api/custom-sources', {
+      method: 'POST',
+      body: { definition: parsed.value, originalId },
+    });
+    const saved = data.source;
+    editor.value = blankEditor();
+    if (originalId && originalId !== saved.id) clearMsg(originalId);
+    const text = originalId
+      ? originalId !== saved.id
+        ? `自定义书源已保存并重命名：${originalId} → ${saved.id}`
+        : '自定义书源已更新并生效'
+      : '自定义书源已创建并生效，可在搜索页使用';
+    setMsg(saved.id, 'ok', text);
+    showNotice('ok', `自定义书源「${saved.name}」已保存并生效`);
+    await load(true);
+  } catch (err) {
+    editor.value.errors = [errorMessage(err)];
+    editor.value.checkOk = false;
+  } finally {
+    editor.value.saving = false;
+  }
+}
+
+function formatEditor() {
+  resetCheck();
+  const parsed = parseEditorJson();
+  if (parsed.error) {
+    editor.value.errors = [parsed.error];
+    editor.value.checkOk = false;
+    return;
+  }
+  editor.value.text = JSON.stringify(parsed.value, null, 2);
+}
+
+function applyTemplate(kind: EditorTemplateKind) {
+  const tpl = kind === 'rule-json' ? RULE_JSON_EXAMPLE : kind === 'rule-html' ? RULE_HTML_EXAMPLE : PORTAL_EXAMPLE;
+  const next = JSON.stringify(tpl, null, 2);
+  if (editor.value.text.trim() && editor.value.text.trim() !== next.trim()) {
+    if (!window.confirm('将用示例覆盖当前编辑内容，确定继续吗？')) return;
+  }
+  editor.value.text = next;
+  resetCheck();
+}
+
+function pickImportFile() {
+  fileInputRef.value?.click();
+}
+
+async function onImportFile(event: Event) {
+  const input = event.target as HTMLInputElement;
+  const file = input.files?.[0];
+  input.value = '';
+  if (!file) return;
+  resetCheck();
+  if (file.size > 512 * 1024) {
+    editor.value.errors = ['文件过大（上限 512 KB），不像是书源定义文件'];
+    editor.value.checkOk = false;
+    return;
+  }
+  try {
+    const text = await file.text();
+    editor.value.text = text;
+    try {
+      JSON.parse(text);
+    } catch (err) {
+      editor.value.errors = [`导入文件的 JSON 语法错误：${(err as Error).message}`];
+      editor.value.checkOk = false;
+      return;
+    }
+    await validateEditor();
+  } catch (err) {
+    resetCheck();
+    editor.value.errors = [`读取文件失败：${errorMessage(err)}`];
+    editor.value.checkOk = false;
+  }
+}
+
+function exportEditor() {
+  const parsed = parseEditorJson();
+  if (parsed.error) {
+    resetCheck();
+    editor.value.errors = [parsed.error];
+    editor.value.checkOk = false;
+    return;
+  }
+  const obj = parsed.value as { id?: unknown };
+  const rawId = typeof obj?.id === 'string' ? obj.id.trim() : '';
+  const base = /^[a-z0-9][a-z0-9_-]{0,47}$/.test(rawId) ? rawId : 'custom-source';
+  const blob = new Blob([`${JSON.stringify(parsed.value, null, 2)}\n`], { type: 'application/json' });
+  const url = URL.createObjectURL(blob);
+  const a = document.createElement('a');
+  a.href = url;
+  a.download = `${base}.json`;
+  document.body.appendChild(a);
+  a.click();
+  a.remove();
+  URL.revokeObjectURL(url);
+}
+
+async function removeCustom(s: SourceStatus) {
+  if (!window.confirm(`确定删除自定义书源「${s.name}」吗？将同时删除其定义文件与本地会话、浏览器配置。`)) return;
+  busy.value = { ...busy.value, [`${s.id}:delete`]: true };
+  try {
+    await api(`/api/custom-sources/${encodeURIComponent(s.id)}`, { method: 'DELETE' });
+    if (editor.value.open && editor.value.originalId === s.id) editor.value = blankEditor();
+    clearMsg(s.id);
+    showNotice('ok', `已删除自定义书源「${s.name}」`);
+  } catch (err) {
+    setMsg(s.id, 'err', errorMessage(err));
+  } finally {
+    const next = { ...busy.value };
+    delete next[`${s.id}:delete`];
+    busy.value = next;
+    await load(true);
+  }
+}
+
 onMounted(() => {
   void load();
   timer = window.setInterval(() => {
@@ -233,6 +713,7 @@ onMounted(() => {
 
 onBeforeUnmount(() => {
   if (timer) window.clearInterval(timer);
+  if (noticeTimer) window.clearTimeout(noticeTimer);
 });
 </script>
 
@@ -241,19 +722,64 @@ onBeforeUnmount(() => {
     <div class="page-head">
       <div>
         <h1>书源与登录</h1>
-        <div class="sub">管理插件、规则与门户书源；登录为可选能力，请仅在你本人的账户下于官方页面完成登录，本软件不索要也不代输账号密码、验证码或扫码内容。</div>
+        <div class="sub">管理插件、规则与门户书源，支持在本页新增、编辑与测试自定义 JSON 书源；登录为可选能力，请仅在你本人的账户下于官方页面完成登录，本软件不索要也不代输账号密码、验证码或扫码内容。</div>
       </div>
       <div class="row">
-        <span v-if="browser" class="small" :class="browser.available ? 'muted' : ''">
-          <span class="badge" :class="browser.available ? 'badge-ok' : 'badge-err'">
-            {{ browser.available ? `系统浏览器可用${browser.channel ? '（' + browser.channel + '）' : ''}` : '系统浏览器不可用' }}
+        <span v-if="browser" class="small">
+          <span class="badge" :class="browser.available ? 'badge-ok' : 'badge-warn'">
+            {{ browser.available ? `浏览器可用${browser.name ? '（' + browser.name + '）' : ''}` : '未检测到可用浏览器' }}
           </span>
         </span>
+        <button class="btn btn-primary" @click="startCreate">{{ editor.open && !editor.originalId ? '正在新增…' : '新增自定义书源' }}</button>
         <button class="btn" @click="load()">刷新</button>
       </div>
     </div>
 
-    <div v-if="browser && !browser.available" class="warn-box banner">{{ browser.message }}</div>
+    <section v-if="browser" class="card browser-card">
+      <div class="row-between">
+        <div class="row">
+          <h2 class="browser-title">浏览器</h2>
+          <span class="badge" :class="browser.available ? 'badge-ok' : 'badge-warn'">{{ browser.available ? '可用' : '不可用' }}</span>
+          <span v-if="browser.name" class="small"><strong>{{ browser.name }}</strong></span>
+          <span v-if="browser.path" class="small mono muted browser-active-path" :title="browser.path">{{ browser.path }}</span>
+        </div>
+        <button class="btn btn-sm" :disabled="browserBusy" @click="refreshBrowser">{{ browserBusy ? '检测中…' : '重新检测' }}</button>
+      </div>
+      <div class="small muted browser-intro">
+        自动识别本机任意 Chromium 内核浏览器（Edge、Chrome、Chromium、360、QQ、搜狗、夸克、千问、2345、UC、傲游、猎豹、华为、联想、百度、115、Brave、Vivaldi、Opera 等），不要求必须安装 Edge 或 Chrome。
+        未检测到浏览器时，规则/插件书源、内置阅读与静态在线阅读仍可正常使用；门户检索、登录窗口和需要脚本渲染的在线页面会跳过或给出明确提示。
+      </div>
+      <div v-if="!browser.available" class="warn-box small">{{ browser.message }}</div>
+      <div v-if="browser.note" class="warn-box small">{{ browser.note }}</div>
+      <div v-if="browser.candidates?.length" class="browser-candidates">
+        <div class="label">已检测到的浏览器（按尝试顺序）</div>
+        <div v-for="c in browser.candidates" :key="c.path" class="browser-candidate small">
+          <span class="badge" :class="c.failed ? 'badge-err' : 'badge-ok'">{{ c.failed ? '启动失败' : '已就绪' }}</span>
+          <strong>{{ c.name }}</strong>
+          <span class="badge badge-muted">{{ candidateSourceLabel(c.source) }}</span>
+          <span class="mono muted browser-candidate-path" :title="c.path">{{ c.path }}</span>
+        </div>
+      </div>
+      <div v-for="(w, i) in browser.warnings || []" :key="i" class="warn-box small">{{ w }}</div>
+      <div class="browser-config">
+        <label class="label" for="browser-custom-path">自定义浏览器路径（可选，留空则自动检测）</label>
+        <div class="row browser-config-row">
+          <input
+            id="browser-custom-path"
+            v-model="browserPathDraft"
+            class="input browser-path-input"
+            type="text"
+            placeholder="例如 C:\Program Files\QianwenApp\qianwen.exe（任意 Chromium 内核浏览器）"
+            @input="onBrowserPathInput"
+            @keyup.enter="saveBrowserPathClick"
+          />
+          <button class="btn btn-sm btn-primary" :disabled="browserBusy" @click="saveBrowserPathClick">{{ browserBusy ? '检测中…' : '保存并检测' }}</button>
+          <button v-if="browser.customPath || browserPathDraft" class="btn btn-sm" :disabled="browserBusy" @click="clearBrowserPath">清除自定义</button>
+        </div>
+        <div v-if="browserError" class="error-box small">{{ browserError }}</div>
+        <div v-if="browserNotice" class="ok-box small">{{ browserNotice }}</div>
+      </div>
+    </section>
 
     <div v-if="activeWindow" class="info-box banner row-between">
       <span>
@@ -265,6 +791,100 @@ onBeforeUnmount(() => {
 
     <div v-if="error" class="error-box banner">{{ error }}</div>
 
+    <div v-if="notice" class="banner row-between" :class="notice.kind === 'ok' ? 'ok-box' : 'error-box'">
+      <span>{{ notice.text }}</span>
+      <button class="btn btn-sm" @click="notice = null">关闭</button>
+    </div>
+
+    <section v-if="editor.open" ref="editorRef" class="card editor-card">
+      <div class="row-between">
+        <div class="row">
+          <h2 class="editor-title">{{ editor.originalId ? `编辑自定义书源：${editor.originalId}` : '新增自定义书源' }}</h2>
+          <span class="badge" :class="editor.originalId ? 'badge-purple' : 'badge-ok'">{{ editor.originalId ? '编辑已有' : '新建' }}</span>
+        </div>
+        <div class="row">
+          <input ref="fileInputRef" type="file" accept=".json,application/json" class="hidden-file" @change="onImportFile" />
+          <button class="btn btn-sm" :disabled="editor.loadingDefinition || editor.saving" @click="pickImportFile">导入 JSON 文件</button>
+          <button class="btn btn-sm" :disabled="editor.loadingDefinition || editor.saving" @click="exportEditor">导出当前 JSON</button>
+          <button class="btn btn-sm" :disabled="editor.saving" @click="closeEditor">关闭</button>
+        </div>
+      </div>
+
+      <p class="small muted editor-help">
+        支持 <strong>规则书源</strong>（<code>type: "rule"</code>，直接请求检索页并用 JSONPath / CSS 选择器抽取条目）与
+        <strong>门户书源</strong>（<code>type: "portal"</code>，用本机 Chromium 内核浏览器打开检索页后抽取条目，Edge、Chrome、360、QQ、搜狗、夸克等均可）。
+        保存后写入 <span class="mono">data/custom/&lt;id&gt;.json</span> 并立即生效，无需重启；插件书源（TypeScript）仍放在
+        <span class="mono">data/plugins/</span>。请仅添加你有权访问的来源，本软件不会绕过登录、验证码或 DRM。
+      </p>
+
+      <div class="row editor-toolbar">
+        <span class="small muted">填入示例：</span>
+        <button class="btn btn-sm" :disabled="editor.saving" @click="applyTemplate('rule-json')">规则 · JSON 接口</button>
+        <button class="btn btn-sm" :disabled="editor.saving" @click="applyTemplate('rule-html')">规则 · HTML 页面</button>
+        <button class="btn btn-sm" :disabled="editor.saving" @click="applyTemplate('portal')">门户 · 浏览器抽取</button>
+        <button class="btn btn-sm" :disabled="editor.loadingDefinition || editor.saving" @click="formatEditor">格式化</button>
+      </div>
+
+      <div v-if="editor.loadingDefinition" class="small muted editor-loading"><span class="spin"></span> 正在读取书源定义…</div>
+      <template v-else>
+        <label class="label" for="custom-source-editor">书源定义（JSON）</label>
+        <textarea
+          id="custom-source-editor"
+          v-model="editor.text"
+          class="textarea editor-textarea"
+          rows="18"
+          spellcheck="false"
+          placeholder="在此粘贴或编写书源 JSON 定义"
+          :disabled="editor.saving"
+        ></textarea>
+
+        <div class="row editor-actions">
+          <button class="btn btn-sm" :disabled="editor.validating || editor.saving" @click="validateEditor">
+            {{ editor.validating ? '校验中…' : '校验定义' }}
+          </button>
+          <label class="label test-label" for="custom-source-test-keyword">测试搜索</label>
+          <input
+            id="custom-source-test-keyword"
+            v-model="editor.testKeyword"
+            class="input input-inline test-input"
+            type="text"
+            maxlength="100"
+            placeholder="输入关键词"
+            @keyup.enter="testEditor"
+          />
+          <button class="btn btn-sm" :disabled="editor.testBusy || editor.saving" @click="testEditor">
+            {{ editor.testBusy ? '测试中…' : '测试' }}
+          </button>
+          <span class="grow"></span>
+          <button class="btn btn-primary" :disabled="editor.saving || editor.loadingDefinition" @click="saveEditor">
+            {{ editor.saving ? '保存中…' : editor.originalId ? '保存修改' : '保存书源' }}
+          </button>
+        </div>
+
+        <div v-if="editor.errors.length" class="error-box small editor-feedback">
+          <div class="feedback-title">书源定义有误：</div>
+          <div v-for="(e, i) in editor.errors" :key="i">· {{ e }}</div>
+        </div>
+        <div v-else-if="editor.checkOk" class="ok-box small editor-feedback">{{ editor.checkSummary || '校验通过' }}</div>
+
+        <div v-if="editor.testError" class="error-box small editor-feedback">测试失败：{{ editor.testError }}</div>
+        <div v-else-if="editor.testResult" class="ok-box small editor-feedback">
+          <div>
+            测试成功：关键词「{{ editor.testResult.keyword }}」返回 {{ editor.testResult.count }} 条，耗时 {{ editor.testResult.elapsedMs }} ms
+            <template v-if="editor.testResult.hasMore">（还有下一页）</template>
+            <template v-if="editor.testResult.total !== undefined">，总计约 {{ editor.testResult.total }} 条</template>。
+          </div>
+          <ul v-if="editor.testResult.books.length" class="test-books">
+            <li v-for="b in editor.testResult.books" :key="b.id">
+              <strong>{{ b.title }}</strong>
+              <span v-if="b.authors?.length" class="muted"> — {{ b.authors.join(' / ') }}</span>
+            </li>
+          </ul>
+          <div v-else class="muted">没有抽取到书目条目，请检查 search.list 与 fields 配置。</div>
+        </div>
+      </template>
+    </section>
+
     <div v-if="loading && sources.length === 0" class="card loading-card">
       <span class="spin"></span> 正在加载书源…
     </div>
@@ -275,12 +895,25 @@ onBeforeUnmount(() => {
           <div class="row">
             <h3 class="source-name">{{ s.name }}</h3>
             <span class="badge badge-info">{{ SOURCE_TYPE_LABEL[s.type] || s.type }}</span>
+            <span v-if="s.custom" class="badge badge-purple" title="保存在 data/custom/ 下的自定义书源">自定义</span>
             <span class="badge badge-muted">v{{ s.version }}</span>
             <span class="badge" :class="licenseClass(s.license)">{{ LICENSE_LABEL[s.license] || s.license }}</span>
             <span v-if="s.experimental" class="badge badge-warn" title="实验性接入，字段或检索效果可能有偏差">实验性</span>
+            <span
+              v-if="s.requiresBrowser"
+              class="badge"
+              :class="browser?.available ? 'badge-muted' : 'badge-warn'"
+              :title="browser?.available ? '该源检索需要通过本机浏览器打开页面' : '该源需要浏览器，但当前未检测到可用浏览器'"
+            >{{ browser?.available ? '需要浏览器' : '缺少浏览器' }}</span>
             <span class="badge" :class="s.enabled ? 'badge-ok' : 'badge-muted'">{{ s.enabled ? '已启用' : '已停用' }}</span>
           </div>
           <div class="row">
+            <template v-if="s.custom">
+              <button class="btn btn-sm" :disabled="isBusy(s.id, 'delete') || (editor.loadingDefinition && editor.originalId !== s.id)" @click="openEdit(s)">编辑</button>
+              <button class="btn btn-danger btn-sm" :disabled="isBusy(s.id, 'delete')" @click="removeCustom(s)">
+                {{ isBusy(s.id, 'delete') ? '删除中…' : '删除' }}
+              </button>
+            </template>
             <button class="btn btn-sm" :disabled="isBusy(s.id, 'toggle')" @click="toggle(s)">{{ s.enabled ? '停用' : '启用' }}</button>
             <button class="btn btn-sm" :disabled="isBusy(s.id, 'reload')" @click="reload(s)">{{ isBusy(s.id, 'reload') ? '重载中…' : '重载' }}</button>
           </div>
@@ -297,6 +930,10 @@ onBeforeUnmount(() => {
 
         <div v-if="s.errors?.length" class="error-box small">
           <div v-for="(e, i) in s.errors" :key="i">加载错误：{{ e }}</div>
+        </div>
+
+        <div v-if="s.requiresBrowser && browser && !browser.available" class="warn-box small">
+          该书源检索需要通过本机浏览器打开页面，当前未检测到可用浏览器，搜索时会自动跳过；可在上方「浏览器」区域填写浏览器路径或重新检测。规则/插件书源与本地阅读不受影响。
         </div>
 
         <div class="session-block">
@@ -329,7 +966,7 @@ onBeforeUnmount(() => {
             <button
               class="btn btn-primary btn-sm"
               :disabled="!browser?.available || Boolean(activeWindow) || isBusy(s.id, 'login')"
-              :title="activeWindow ? '当前已有可见窗口，请先完成或关闭' : ''"
+              :title="loginDisabledReason()"
               @click="openLogin(s)"
             >
               {{ isBusy(s.id, 'login') ? '打开中…' : '打开登录窗口' }}
@@ -407,6 +1044,67 @@ onBeforeUnmount(() => {
   gap: 8px;
 }
 
+.browser-card {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  margin-bottom: 14px;
+}
+
+.browser-title {
+  font-family: Georgia, 'Songti SC', 'SimSun', serif;
+  font-size: 18px;
+}
+
+.browser-intro {
+  line-height: 1.65;
+}
+
+.browser-active-path {
+  overflow-wrap: anywhere;
+  word-break: break-all;
+}
+
+.browser-candidates {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  background: #faf8f3;
+  border: 1px solid var(--line-soft);
+  border-radius: 8px;
+  padding: 8px 10px;
+}
+
+.browser-candidate {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+}
+
+.browser-candidate-path {
+  font-size: 11.5px;
+  overflow-wrap: anywhere;
+  word-break: break-all;
+}
+
+.browser-config {
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+}
+
+.browser-config-row {
+  gap: 6px;
+  align-items: center;
+}
+
+.browser-path-input {
+  flex: 1 1 320px;
+  min-width: 0;
+}
+
 .source-card.is-disabled {
   background: #fbfaf7;
 }
@@ -445,5 +1143,88 @@ onBeforeUnmount(() => {
   display: flex;
   flex-direction: column;
   gap: 2px;
+}
+
+.editor-card {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  margin-bottom: 14px;
+}
+
+.editor-title {
+  font-family: Georgia, 'Songti SC', 'SimSun', serif;
+  font-size: 18px;
+}
+
+.editor-help {
+  line-height: 1.7;
+}
+
+.editor-help code {
+  font-family: var(--mono);
+  font-size: 11.5px;
+  background: #f4f2ec;
+  border-radius: 4px;
+  padding: 1px 4px;
+}
+
+.hidden-file {
+  display: none;
+}
+
+.editor-toolbar {
+  gap: 6px;
+}
+
+.editor-textarea {
+  min-height: 300px;
+  font-size: 12.5px;
+  line-height: 1.55;
+  tab-size: 2;
+}
+
+.editor-loading {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 18px 0;
+}
+
+.editor-actions {
+  gap: 6px;
+}
+
+.test-label {
+  margin-left: 4px;
+}
+
+.test-input {
+  width: 160px;
+}
+
+.editor-feedback {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+
+.feedback-title {
+  font-weight: 600;
+}
+
+.test-books {
+  margin: 4px 0 0;
+  padding-left: 18px;
+}
+
+.test-books li {
+  margin: 1px 0;
+}
+
+@media (max-width: 720px) {
+  .test-input {
+    width: 100%;
+  }
 }
 </style>

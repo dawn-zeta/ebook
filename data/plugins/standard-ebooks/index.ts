@@ -99,7 +99,7 @@ export default function createSource(ctx: SeCtx) {
           licenseNote: 'Standard Ebooks 公版精校电子书（美国公版范围）',
           downloads,
           links: [{ label: 'Standard Ebooks 书目页', url: `https://standardebooks.org${path}` }],
-          onlineReadUrl: `https://standardebooks.org${path}`,
+          onlineReadUrl: `https://standardebooks.org${path}/text`,
           extra: { path, slug },
         };
         if (cover) book.cover = cover;

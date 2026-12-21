@@ -1,19 +1,11 @@
 # EBook · 本地图书搜索与阅读
 
-一个完全在本机运行的电子书聚合检索与阅读工具：并行检索多个**合法公开书源**（公版 / 开放获取 / 图书馆与正版阅读平台官网入口），下载书源提供的电子书到本地，并在内置阅读器中阅读 EPUB / PDF / TXT。
+一个完全在本机运行的电子书聚合检索与阅读工具：并行检索多个书源（公版 / 开放获取 / 图书馆与正版阅读平台官网入口），下载书源提供的电子书到本地，在内置阅读器中阅读 EPUB / PDF / TXT，或在应用内直接阅读官网公开页面。
 
 - 后端：Node.js 24（原生 TypeScript 运行）+ Fastify + SQLite（`node:sqlite`）
 - 前端：Vue 3 + Vite + vue-router，浅色纸感界面，中文
 - 桌面端：Tauri v2，Windows x64 安装包
 - 仅监听 `127.0.0.1`，无需登录本软件，所有数据保存在本机
-
-## 合规声明与边界
-
-- **不接入影子图书馆**：不包含、不提供 LibGen、Z-Library、Sci-Hub、Anna's Archive、流亡图书馆等盗版站点的任何入口、镜像、API 或解析规则。
-- **不审核下载需求**：图书带有下载选项（`downloads` 或书源实现了 `resolveDownload`）即可在界面下载，不按 `license` 字段拦截；没有直接下载选项的来源只提供官网阅读或登录入口。
-- **登录由用户本人完成**：需要登录的站点通过「打开登录窗口」在本机 Edge/Chrome 中由用户自己在官网登录，或由用户手动粘贴本人浏览器里的 Cookie / 令牌；软件不索要、不代输账号密码、验证码或扫码内容，不绕过登录与风控。
-- **不抓正文、不破解 DRM**：门户型书源仅在官方页面检索书目并给出官网阅读链接；不逆向私有 API、不绕过登录与 DRM。
-- 登录状态仅为本地启发式判断（如检测到关键 Cookie），实际权限以官网为准；遇到 429 / 403 / 人机验证页会进入冷却并提示用户。
 
 ## 功能概览
 
@@ -23,7 +15,10 @@
 | 下载管理 | 队列（最多 2 并发）、进度、重试，完成后自动入库 |
 | 我的图书馆 | 本地文件管理、保存文件、删除、阅读进度 |
 | 内置阅读器 | EPUB（epubjs）、PDF（pdfjs-dist）、TXT，自动保存并恢复进度 |
+| 应用内在线阅读 | 官网可免登录阅读的页面直接在应用内抓取、消毒并排版显示，不弹浏览器窗口；支持目录/章节链接跳转与上一页/下一页，脚本渲染页面自动改用本机无头浏览器，未检测到浏览器时保留静态抓取与「在浏览器打开原网页」兜底 |
 | 书源与登录 | 启停、重载、会话状态、打开登录窗口、导入 Cookie/令牌、解除冷却、日志 |
+| 浏览器支持 | 自动识别本机任意 Chromium 内核浏览器（Edge、Chrome、Chromium、360、QQ、搜狗、夸克、千问、2345、UC、傲游、猎豹、华为、联想、百度、115、Brave、Vivaldi、Opera、Yandex 等）及注册表登记的其他浏览器，支持自定义路径与启动失败自动回退；未检测到浏览器时规则/插件书源、内置阅读与静态在线阅读照常可用，门户检索、登录窗口与需要脚本渲染的页面自动跳过或给出提示 |
+| 自定义书源 | 在「书源与登录」页内直接新增、编辑、校验、测试搜索、导入/导出与删除自定义 JSON 书源（规则 / 门户），保存到 `data/custom/<id>.json` 后立即生效，无需重启 |
 | 请求策略 | 限速、超时、重试、缓存、UA、代理、SSRF 防护、风控冷却 |
 | 备份与恢复 | 导出/导入策略、启停状态、阅读进度与可选会话（明文或 scrypt + AES-256-GCM 加密） |
 | 检查更新 | 对照 GitHub Releases 最新版本，提供 Windows 安装包下载链接 |
@@ -33,7 +28,7 @@
 
 ### 方式一：Windows 桌面版（推荐）
 
-到 [GitHub Releases](https://github.com/dawn-zeta/ebook/releases/latest) 下载最新安装包（当前 `EBook_0.1.2_x64-setup.exe`，约 35 MB），双击安装即可，简体中文、按当前用户安装、无需管理员权限。
+到 [GitHub Releases](https://github.com/dawn-zeta/ebook/releases/latest) 下载最新安装包（当前 `EBook_0.1.3_x64-setup.exe`，约 35 MB），双击安装即可，简体中文、按当前用户安装、无需管理员权限。
 
 - 桌面端数据位置：`%LOCALAPPDATA%\com.ebook.desktop\data`（首次启动自动复制内置书源），日志在 `%LOCALAPPDATA%\com.ebook.desktop\logs\host.log`，下载的电子书在 `%USERPROFILE%\Downloads\EBook`。
 - 应用内「检查更新」页会自动查询最新版本；点击下载后由系统浏览器打开安装包链接，覆盖安装不会丢失本地配置与图书。
@@ -41,7 +36,7 @@
 
 ### 方式二：源码运行
 
-环境要求：**Node.js 24+**，系统已安装 **Microsoft Edge 或 Google Chrome**（也可用 `EBOOK_BROWSER_PATH` 指定）。
+环境要求：**Node.js 24+**。门户书源检索、登录窗口与脚本渲染在线阅读需要任意 **Chromium 内核浏览器**（自动识别 Edge、Chrome、Chromium、360、QQ、搜狗、夸克、千问、2345、UC、傲游、猎豹、华为、联想、百度、115、Brave、Vivaldi、Opera、Yandex 等，不要求必须安装 Edge 或 Chrome；也支持 Windows 注册表登记的其他浏览器），可在「书源与登录」页填写自定义路径或设置 `EBOOK_BROWSER_PATH`。未安装/无法启动浏览器时软件照常运行：规则/插件书源、内置阅读、静态在线阅读仍可用，门户检索自动跳过并提示，登录窗口和需要脚本渲染的页面会给出中文说明。
 
 ```bash
 npm install        # 安装依赖（npm workspaces）
@@ -67,11 +62,11 @@ npm run desktop:build   # 完整打包，产物在 packages/desktop/src-tauri/ta
 
 | ID | 名称 | 类型 | 许可 | 登录 | 说明 |
 | --- | --- | --- | --- | --- | --- |
-| `standard-ebooks` | Standard Ebooks | 插件 | 公版 | 无需 | 精校公版书，EPUB / AZW3 / Kobo / 高级排版直接下载 |
+| `standard-ebooks` | Standard Ebooks | 插件 | 公版 | 无需 | 精校公版书，EPUB / AZW3 / Kobo / 高级排版直接下载，支持应用内在线阅读 |
 | `gutendex` | Project Gutenberg（Gutendex） | 插件 | 公版 | 无需 | 古登堡公开接口检索，提供官网 EPUB / HTML / TXT 下载 |
 | `oapen` | OAPEN 开放获取图书 | 规则 | 外部/官网 | 无需 | 实验性；DSpace 7 公开接口，仅检索与官网跳转 |
 | `open-library` | Open Library | 规则 | 仅元数据 | 无需 | 实验性；元数据检索，跳转官网阅读/借阅 |
-| `weread` | 微信读书 | 门户 | 外部/官网 | 浏览器会话 | 检索官方搜索 JSON；登录后打开官方阅读页 |
+| `weread` | 微信读书 | 门户 | 外部/官网 | 浏览器会话 | 检索官方搜索 JSON；登录后在应用内尝试打开官方阅读页，无法提取时可在浏览器中打开 |
 | `ncpssd` | 国家哲学社会科学文献中心 | 门户 | 外部/官网 | 浏览器会话 | 实验性；官网文献检索与全文入口 |
 | `nlc` | 国家数字图书馆 | 门户 | 外部/官网 | 浏览器会话 | 实验性；仅提供登录窗口与官网入口 |
 | `shlib` | 上海图书馆 | 门户 | 外部/官网 | 浏览器会话 | 实验性；仅提供登录窗口与官网入口 |
@@ -86,7 +81,14 @@ npm run desktop:build   # 完整打包，产物在 packages/desktop/src-tauri/ta
 
 - `data/plugins/<id>/`：插件书源，`manifest.json` + 入口 `index.ts`（QuickJS 沙箱内运行，可通过 `ctx.http` 发起 GET/POST/HEAD 请求）。
 - `data/rules/<id>.json`：JSON 规则书源（HTML 选择器或 JSON 路径抽取）。
-- `data/portals/<id>.json`：门户书源（Playwright 驱动系统浏览器检索官方页面，`webOnly` 表示仅提供官网入口）。
+- `data/portals/<id>.json`：门户书源（Playwright 驱动本机 Chromium 内核浏览器检索官方页面，`webOnly` 表示仅提供官网入口；未检测到可用浏览器时该源检索自动跳过并提示）。
+- `data/custom/<id>.json`：自定义规则 / 门户书源。可在「书源与登录」页直接点「新增自定义书源」编写、校验、测试搜索并保存（也可粘贴、导入或导出 JSON）；编辑已有自定义书源时支持修改 `id` 重命名，删除会同时清理定义文件、本地会话与浏览器配置。
+
+**自定义书源 JSON 要点**（页内提供三种示例可一键填入）：
+
+- 公共字段：`id`（小写字母/数字/连字符/下划线，≤48 字符，同时作为文件名）、`name`、`version`、`type`（`rule` 或 `portal`）、`license`、`domains`（声明站点域名，影响应用内在线阅读的域名校验）、`rateLimit.rps`、`auth`、`timeoutMs`。
+- 规则书源（`type: "rule"`）：`search.url`（可用 `{{keyword}}`、`{{page}}` 占位符）、`search.method`（`GET`/`POST`）、`search.mode`（`json`/`html`）、`search.list`（JSONPath 或 CSS 选择器）、`fields`（至少 `id`、`title`；JSON 模式用 JSONPath，HTML 模式用 CSS 选择器，`@href`/`@src`/`@attr` 取属性并自动补全相对地址）、`templates.{detail,reader,cover}`（用 `{字段名}` 模板生成来源页、在线阅读地址与封面）、`downloads`（格式 → 地址模板）。
+- 门户书源（`type: "portal"`）：`homepage`、`auth.type: "browser-session"`、`search.url`（`{{keyword}}`、`{{queryB64}}` 等占位符）、`waitMs`、`resultSelector`、`itemSelector`、`titleSelector`、`authorSelector`、`coverSelector`、`bookIdPattern`、`readerUrl`（`{bookId}`/`{href}`），或 `search.json`（`list`/`title`/`id`/`author`/`cover`/`url` 字段路径）。
 
 公共接口与类型见 `packages/sdk/src/index.ts`（`BookSource`、`Book`、`AuthConfig` 等）。`Book.license` 取值：`public-domain` / `open-access` / `metadata-only` / `external` / `copyrighted`；`AuthConfig.type` 取值：`none` / `cookie` / `token` / `browser-session`。
 
@@ -98,7 +100,7 @@ npm run desktop:build   # 完整打包，产物在 packages/desktop/src-tauri/ta
 | `EBOOK_HOST` | `127.0.0.1` | 监听地址（建议保持本机回环） |
 | `EBOOK_DATA_DIR` | `<项目>/data` | 数据目录（书源、数据库、会话、备份等） |
 | `EBOOK_DOWNLOAD_DIR` | `<项目>/downloads` | 电子书保存目录 |
-| `EBOOK_BROWSER_PATH` | 自动探测 | 指定 Edge/Chrome 可执行文件 |
+| `EBOOK_BROWSER_PATH` | 自动探测 | 优先指定 Chromium 内核浏览器可执行文件（页面内保存的自定义路径在 `data/browser.json`，同样优先于自动探测；失效时会给出警告并继续自动检测） |
 | `EBOOK_ALLOW_PRIVATE` | 未设置 | 设为 `1` 允许请求内网/回环地址（默认禁止，仅用于调试） |
 | `EBOOK_WEB_DIST` | `<项目>/packages/web/dist` | 前端构建产物目录覆盖 |
 | `EBOOK_PARENT_PIPE` | 未设置 | 设为 `1` 时 stdin 关闭即优雅退出（桌面壳自动设置） |
@@ -112,21 +114,21 @@ npm run desktop:build   # 完整打包，产物在 packages/desktop/src-tauri/ta
 ```text
 packages/
 ├─ sdk/src/index.ts        # 书源 SDK 类型
-├─ host/src/               # Fastify 宿主：index / config / registry / http-client / update /
-│                          #   plugin-runner / rule-source / portal-source / browser-manager /
-│                          #   downloader / db / policy / session-store / backup
+├─ host/src/               # Fastify 宿主：index / config / registry / custom-sources / http-client / update /
+│                          #   plugin-runner / rule-source / portal-source / online-reader /
+│                          #   browser-manager / browser-detect / downloader / db / policy / session-store / backup
 ├─ web/src/                # Vue 3 前端（搜索/图书馆/下载/书源/策略/备份/检查更新/阅读器）
 └─ desktop/                # Tauri v2 桌面壳与 stage 脚本
-data/                      # plugins/、rules/、portals/、ebook.sqlite、sessions/、profiles/、policy.json、backups/
+data/                      # plugins/、rules/、portals/、custom/、ebook.sqlite、sessions/、profiles/、policy.json、browser.json、backups/
 downloads/                 # 下载的电子书（按书源分目录）
 ```
 
-运行时文件（数据库、会话、profiles、状态、策略、备份、下载）均在 `.gitignore` 中忽略；彻底重置可删除这些文件并保留 `data/{plugins,rules,portals}`。
+运行时文件（数据库、会话、profiles、状态、策略、浏览器配置、备份、自定义书源、下载）均在 `.gitignore` 中忽略；彻底重置可删除这些文件并保留 `data/{plugins,rules,portals}`。
 
 ## 请求策略与安全
 
 - 所有 HTTP 请求统一经 `HttpClient`：每主机串行排队 + 抖动、限速、超时、指数退避重试、响应缓存、UA 与代理（`http/https/socks5/socks5h`，在「请求策略」页修改）。
-- 429 触发限流冷却，403/412/503 或识别到人机验证/登录页时进入更长冷却，不会尝试破解验证码。
+- 429 触发限流冷却，403/412/503 或识别到人机验证/登录页时进入更长冷却。
 - SSRF 防护：默认拒绝内网/回环/链路本地地址并校验 DNS 结果，重定向逐跳校验且跨源剥离凭据。
 - 下载安全：单文件上限 512 MB，拒绝将 HTML/JSON 错误页当作电子书，文件名清洗并限制在下载目录内。
 - 本机接口防护：仅监听 `127.0.0.1`，写操作校验 `Origin` 为本机页面。
@@ -135,7 +137,8 @@ downloads/                 # 下载的电子书（按书源分目录）
 ## 登录与阅读
 
 - **登录**（6 个门户书源）：可在「书源与登录」页打开可见登录窗口由本人登录后点「我已完成登录」保存会话（15 分钟自动关闭，同一时间仅一个可见窗口），或手动导入 Cookie / 令牌；「清除会话」会同时删除会话文件与浏览器配置目录。
-- **在线阅读**：支持 EPUB、PDF、TXT；EPUB 保存 CFI，PDF 保存页码，TXT 保存滚动比例，停止操作约 0.8 秒后自动保存并在下次打开时恢复。
+- **在线阅读（应用内）**：带官网阅读链接的图书（如 Standard Ebooks 在线版、OAPEN / Open Library 页面、门户书源条目）点击「在线阅读」后由宿主请求官网页面，提取正文并经白名单消毒后排版显示，不弹出浏览器窗口；正文内的站内链接、目录（如 Standard Ebooks 的 `/text` 目录）和底部「上一页 / 下一页」可直接点击继续阅读，未声明域名的外部链接会被拦截。页面依赖脚本渲染时自动回退到本机无头浏览器（任意 Chromium 内核浏览器，启动失败会自动改用下一个候选）渲染；未检测到可用浏览器时仅使用静态抓取，需要脚本渲染的页面会提示安装/配置浏览器并保留「在浏览器打开原网页」兜底；需要登录、人机验证或无法提取时给出提示，并保留「打开官网登录」「在浏览器打开原网页」入口。
+- **本地文件阅读**：内置阅读器支持 EPUB、PDF、TXT；EPUB 保存 CFI，PDF 保存页码，TXT 保存滚动比例，停止操作约 0.8 秒后自动保存并在下次打开时恢复。
 - **备份**：`data/backups/` 下导出明文 JSON 或 `.ebookbak`（至少 6 位密码，scrypt + AES-256-GCM），内容含策略、启停状态、阅读进度与可选会话，不含电子书文件本身。
 
 ## 核心 HTTP API
@@ -151,14 +154,21 @@ downloads/                 # 下载的电子书（按书源分目录）
 | `GET /api/search/stream?q=&page=` | 流式聚合搜索（NDJSON：`start` 含全部书源 → 每个书源完成即推送一条 `source`，含状态与书目 → 最后 `done`） |
 | `POST /api/downloads` / `GET /api/downloads` / `POST /api/downloads/:id/retry` | 下载任务管理 |
 | `GET /api/library`、`/api/library/:id/file`、`PUT /api/library/:id/progress`、`DELETE /api/library/:id` | 图书馆与阅读进度 |
-| `GET /api/sources`、`POST /api/sources/:id/(enable\|disable\|reload\|verify-session\|cookie\|token\|login\|login/complete\|login/cancel\|clear-session\|clear-cooldown\|open-reader)` | 书源与登录会话 |
+| `GET /api/sources`、`POST /api/sources/:id/(enable\|disable\|reload\|verify-session\|cookie\|token\|login\|login/complete\|login/cancel\|clear-session\|clear-cooldown\|open-reader\|online-read)` | 书源与登录会话；`online-read` 按书源会话抓取并提取官网页面正文（返回 `{ page: { title, url, html, prevUrl, nextUrl, mode, ... } }`），`open-reader` 在可见浏览器窗口打开原网页 |
+| `GET/POST /api/custom-sources`、`GET /api/custom-sources/:id`、`DELETE /api/custom-sources/:id`、`POST /api/custom-sources/(validate\|test)` | 自定义书源管理：列表、读取定义、保存（新建或按 `originalId` 更新/重命名）、删除、仅校验（`validate` 返回 `{ valid, errors, summary }`）、不带保存地测试搜索（`test` 接收 `{ definition, keyword }`） |
 | `GET/PUT /api/policy` | 请求策略 |
+| `GET /api/browser/status` | 浏览器检测状态（当前使用的浏览器、候选列表、警告、备注、自定义路径） |
+| `PUT /api/browser/config` | 设置自定义浏览器路径（`{ "executablePath": "C:\\...\\browser.exe" }`，空字符串清除），保存到 `data/browser.json` 并重新检测 |
+| `POST /api/browser/refresh` | 重新读取配置并检测浏览器（清除失败退避） |
+| `POST /api/browser/close` | 关闭当前可见浏览器窗口（登录/阅读） |
 | `POST /api/backup/export`、`GET /api/backup/file?name=`、`POST /api/backup/import` | 备份导出 / 下载 / 导入 |
 
 ## 常见问题
 
-- **部分源超时或失败**：多为网络可达性问题，在「请求策略」配置代理或停用该源；门户源首次检索需启动无头浏览器，耗时数秒属正常。
-- **提示系统浏览器不可用**：安装 Edge/Chrome，或设置 `EBOOK_BROWSER_PATH` 后重启宿主。
-- **门户源为空或提示需登录**：到「书源与登录」查看日志，点「打开登录窗口」由本人完成登录。
+- **部分源超时或失败**：多为网络可达性问题，在「请求策略」配置代理或停用该源；门户源首次检索需启动无头浏览器，耗时数秒属正常；未检测到可用浏览器时门户源显示「缺浏览器 / 浏览器不可用」并自动跳过，不影响其他书源。
+- **提示未检测到可用浏览器 / 浏览器启动失败**：在「书源与登录」页顶部查看已检测到的候选与失败原因；可安装或修复任意 Chromium 内核浏览器（Edge、Chrome、360、QQ、搜狗、夸克、千问、Brave、Vivaldi 等），在页面内填写自定义浏览器路径并点「保存并检测」，或设置 `EBOOK_BROWSER_PATH` 后重启宿主；某个候选启动失败时会自动回退到下一个候选。
+- **门户源为空或提示需登录**：到「书源与登录」查看日志，点「打开登录窗口」由本人完成登录（需本机有可用浏览器）。
+- **「在线阅读」提示需要登录或无法提取**：需要登录的站点先点「打开官网登录」由本人完成登录，再回到阅读页点「刷新」；依赖特殊脚本或受保护的页面可点「在浏览器打开原网页」；未检测到浏览器时仅做静态抓取，页面依赖脚本渲染会给出提示。
+- **自定义书源保存后搜不到结果**：先在「书源与登录」页点「编辑」或「新增自定义书源」，用「测试搜索」验证选择器 / JSONPath 与字段映射（`fields.id`、`fields.title` 必填）；确认书源已启用且未处于冷却；门户书源依赖本机浏览器，首次测试较慢，未检测到浏览器时会提示跳过；与已有书源 `id` 重复会被拒绝。
 - **检查更新失败**：可能是网络不通或 GitHub API 匿名限流，可在「请求策略」配置代理后重试；桌面端安装后启动失败可查看 `%LOCALAPPDATA%\com.ebook.desktop\logs\host.log`。
 - **开发约定**：宿主与 SDK 由 Node 24 原生执行 TypeScript，相对导入需带 `.ts` 扩展名，类型导入用 `import type`，不使用 `enum`、参数属性等需转译语法。

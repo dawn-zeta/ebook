@@ -29,6 +29,25 @@ export interface Book {
   extra?: Record<string, unknown>;
 }
 
+export interface OnlineReadPage {
+  sourceId: string;
+  sourceName: string;
+  url: string;
+  requestedUrl: string;
+  title: string;
+  authors?: string;
+  siteName?: string;
+  html: string;
+  textLength: number;
+  mode: 'static' | 'rendered';
+  prevUrl?: string;
+  nextUrl?: string;
+  prevLabel?: string;
+  nextLabel?: string;
+  truncated: boolean;
+  fetchedAt: number;
+}
+
 export interface SessionInfo {
   hasCookies: boolean;
   cookieCount: number;
@@ -66,6 +85,8 @@ export interface SourceStatus {
   domains: string[];
   experimental: boolean;
   enabled: boolean;
+  custom: boolean;
+  requiresBrowser: boolean;
   auth?: AuthConfig;
   canBrowserLogin: boolean;
   canImportCookie: boolean;
@@ -78,10 +99,46 @@ export interface SourceStatus {
   errors: string[];
 }
 
+export interface CustomSourceValidateResult {
+  valid: boolean;
+  errors: string[];
+  summary: {
+    id: string;
+    name: string;
+    type: 'rule' | 'portal';
+    version: string;
+    domains: string[];
+  } | null;
+}
+
+export interface CustomSourceTestResult {
+  keyword: string;
+  count: number;
+  total?: number;
+  hasMore: boolean;
+  elapsedMs: number;
+  books: Book[];
+}
+
+export interface BrowserCandidateInfo {
+  id: string;
+  name: string;
+  path: string;
+  source: 'env' | 'custom' | 'detected';
+  failed?: boolean;
+}
+
 export interface BrowserAvailability {
   available: boolean;
   channel?: string;
+  name?: string;
+  path?: string;
   message: string;
+  candidates?: BrowserCandidateInfo[];
+  customPath?: string;
+  warnings?: string[];
+  note?: string;
+  lastError?: string;
 }
 
 export interface ActiveWindow {

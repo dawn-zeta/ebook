@@ -2,10 +2,17 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { chromium, type BrowserContext, type Page } from 'playwright-core';
 import type { SourceManifest } from '../../sdk/src/index.ts';
-import { PROFILE_DIR } from './config.ts';
+import { BROWSER_CONFIG_PATH, PROFILE_DIR } from './config.ts';
 import { loadPolicy } from './policy.ts';
 import { SourceError } from './errors.ts';
 import { hostMatchesDomain, isHostInDomains } from './url-safety.ts';
+import {
+  detectBrowserCandidates,
+  resolveBrowserExecutable,
+  type BrowserCandidate,
+  type BrowserSource,
+  type DetectBrowserResult,
+} from './browser-detect.ts';
 
 export interface BrowserCookie {
   name: string;
@@ -17,6 +24,34 @@ export interface BrowserCookie {
   secure?: boolean;
 }
 
+export interface BrowserCandidateInfo extends BrowserCandidate {
+  failed?: boolean;
+}
+
+export interface BrowserAvailability {
+  available: boolean;
+  channel?: string;
+  name?: string;
+  path?: string;
+  message: string;
+  candidates: BrowserCandidateInfo[];
+  customPath?: string;
+  warnings: string[];
+  note?: string;
+  lastError?: string;
+}
+
+export interface BrowserInfo {
+  channel?: string;
+  name?: string;
+  executablePath: string;
+}
+
+export interface BrowserManagerOptions {
+  detect?: () => DetectBrowserResult;
+  configPath?: string;
+}
+
 interface ActiveVisible {
   sourceId: string;
   purpose: 'login' | 'reader';
@@ -25,70 +60,228 @@ interface ActiveVisible {
   timer?: NodeJS.Timeout;
 }
 
-const VISIBLE_WINDOW_TTL_MS = 15 * 60 * 1000;
+interface LaunchFailure {
+  at: number;
+  message: string;
+}
 
-function detectBrowser(): { channel?: string; executablePath?: string } | null {
-  const envPath = process.env.EBOOK_BROWSER_PATH;
-  if (envPath && fs.existsSync(envPath)) return { executablePath: envPath };
-  const candidates: Array<[string, string]> =
-    process.platform === 'win32'
-      ? [
-          ['msedge', 'C:/Program Files (x86)/Microsoft/Edge/Application/msedge.exe'],
-          ['msedge', 'C:/Program Files/Microsoft/Edge/Application/msedge.exe'],
-          ['chrome', 'C:/Program Files/Google/Chrome/Application/chrome.exe'],
-          ['chrome', 'C:/Program Files (x86)/Google/Chrome/Application/chrome.exe'],
-        ]
-      : process.platform === 'darwin'
-        ? [
-            ['chrome', '/Applications/Google Chrome.app/Contents/MacOS/Google Chrome'],
-            ['msedge', '/Applications/Microsoft Edge.app/Contents/MacOS/Microsoft Edge'],
-          ]
-        : [
-            ['chrome', '/usr/bin/google-chrome'],
-            ['chrome', '/usr/bin/chromium'],
-            ['msedge', '/usr/bin/microsoft-edge'],
-          ];
-  for (const [channel, file] of candidates) {
-    if (fs.existsSync(file)) return { channel };
-  }
-  return null;
+const VISIBLE_WINDOW_TTL_MS = 15 * 60 * 1000;
+const FAILURE_BACKOFF_MS = 60 * 1000;
+
+function normalizedKey(filePath: string): string {
+  const resolved = path.resolve(filePath);
+  return process.platform === 'win32' ? resolved.toLowerCase() : resolved;
+}
+
+function summarizeLaunchError(err: unknown): string {
+  const raw = err instanceof Error ? err.message : String(err);
+  const lines = raw
+    .split(/\r?\n/)
+    .map((line) => line.replace(/^\s*(?:browserType\.\w+:\s*)?/, '').trim())
+    .filter(Boolean);
+  const text = lines.length > 0 ? lines.join(' ') : '未知错误';
+  return text.length > 220 ? `${text.slice(0, 220)}…` : text;
 }
 
 export class BrowserManager {
   private activeVisible: ActiveVisible | null = null;
   private profileLocks = new Map<string, Promise<unknown>>();
-  private browserInfo: { channel?: string; executablePath?: string } | null | undefined;
+  private detection: DetectBrowserResult | null = null;
+  private customPath: string | null | undefined;
+  private configWarning: string | null = null;
+  private failures = new Map<string, LaunchFailure>();
+  private activePath: string | null = null;
+  private lastNote: string | null = null;
+  private readonly detectFn?: () => DetectBrowserResult;
+  private readonly configPath: string;
 
-  getBrowserInfo(): { channel?: string; executablePath?: string } | null {
-    if (this.browserInfo === undefined) this.browserInfo = detectBrowser();
-    return this.browserInfo;
+  constructor(options: BrowserManagerOptions = {}) {
+    this.detectFn = options.detect;
+    this.configPath = options.configPath ?? BROWSER_CONFIG_PATH;
   }
 
-  availability(): { available: boolean; channel?: string; message: string } {
-    const info = this.getBrowserInfo();
-    if (!info) {
+  private ensureConfigLoaded(): void {
+    if (this.customPath !== undefined) return;
+    this.customPath = null;
+    this.configWarning = null;
+    if (this.detectFn) return;
+    try {
+      if (!fs.existsSync(this.configPath)) return;
+      const raw = JSON.parse(fs.readFileSync(this.configPath, 'utf8')) as { executablePath?: unknown };
+      if (typeof raw.executablePath === 'string' && raw.executablePath.trim()) {
+        const resolved = resolveBrowserExecutable(raw.executablePath);
+        if (resolved) this.customPath = resolved;
+      }
+    } catch {
+      this.configWarning = `自定义浏览器配置文件无法解析，已忽略：${this.configPath}`;
+    }
+  }
+
+  private getDetection(): DetectBrowserResult {
+    if (this.detection) return this.detection;
+    this.ensureConfigLoaded();
+    let result: DetectBrowserResult;
+    if (this.detectFn) {
+      result = this.detectFn();
+    } else {
+      result = detectBrowserCandidates({ customPath: this.customPath ?? undefined });
+    }
+    const warnings = [...(this.configWarning ? [this.configWarning] : []), ...(result.warnings ?? [])];
+    this.detection = {
+      candidates: Array.isArray(result.candidates) ? result.candidates : [],
+      warnings,
+    };
+    return this.detection;
+  }
+
+  private resetCaches(): void {
+    this.detection = null;
+    this.failures.clear();
+    this.activePath = null;
+    this.lastNote = null;
+  }
+
+  private isFreshFailure(filePath: string, now: number): boolean {
+    const failure = this.failures.get(normalizedKey(filePath));
+    return Boolean(failure && now - failure.at < FAILURE_BACKOFF_MS);
+  }
+
+  getBrowserInfo(): BrowserInfo | null {
+    const avail = this.availability();
+    if (!avail.available || !avail.path) return null;
+    return { channel: avail.channel, name: avail.name, executablePath: avail.path };
+  }
+
+  availability(): BrowserAvailability {
+    const detection = this.getDetection();
+    const now = Date.now();
+    const candidates: BrowserCandidateInfo[] = detection.candidates.map((c) => {
+      const failed = this.isFreshFailure(c.path, now) || undefined;
+      return { ...c, failed };
+    });
+    const base = {
+      candidates,
+      customPath: this.customPath ?? undefined,
+      warnings: detection.warnings,
+    };
+    if (detection.candidates.length === 0) {
       return {
+        ...base,
         available: false,
-        message: '未找到可用的 Edge 或 Chrome 浏览器（可设置环境变量 EBOOK_BROWSER_PATH 指定路径）',
+        message:
+          '未检测到可用的 Chromium 内核浏览器。规则/插件书源、内置阅读与静态在线阅读不受影响；门户检索、登录窗口和需要脚本渲染的在线阅读会暂时跳过或给出提示。请安装任意 Chromium 内核浏览器（如 Edge、Chrome、360、QQ、搜狗、夸克、千问、2345、UC、傲游、Brave、Vivaldi、Opera 等），或在下方填写浏览器可执行文件路径。',
       };
     }
-    return { available: true, channel: info.channel, message: '浏览器可用' };
+    const usable = detection.candidates.filter((c) => !this.isFreshFailure(c.path, now));
+    if (usable.length === 0) {
+      let latest: LaunchFailure | undefined;
+      for (const candidate of detection.candidates) {
+        const failure = this.failures.get(normalizedKey(candidate.path));
+        if (failure && (!latest || failure.at > latest.at)) latest = failure;
+      }
+      const errMsg = latest?.message || '未知错误';
+      const first = detection.candidates[0];
+      return {
+        ...base,
+        available: false,
+        channel: first.id,
+        name: first.name,
+        path: first.path,
+        lastError: errMsg,
+        message: `已检测到 ${detection.candidates.length} 个浏览器，但启动失败：${errMsg}。规则/插件书源、内置阅读与静态在线阅读仍可正常使用；请尝试修复或安装其他 Chromium 内核浏览器，或在下方修改自定义浏览器路径后点击“重新检测”。`,
+      };
+    }
+    const activeKey = this.activePath ? this.activePath : null;
+    const preferred =
+      (activeKey ? usable.find((c) => normalizedKey(c.path) === normalizedKey(activeKey)) : undefined) ??
+      usable[0];
+    const failedCount = detection.candidates.length - usable.length;
+    const message =
+      failedCount > 0
+        ? `浏览器可用：${preferred.name}（已自动回退；另有 ${failedCount} 个候选启动失败）`
+        : `浏览器可用：${preferred.name}${detection.candidates.length > 1 ? `（共检测到 ${detection.candidates.length} 个浏览器）` : ''}`;
+    return {
+      ...base,
+      available: true,
+      channel: preferred.id,
+      name: preferred.name,
+      path: preferred.path,
+      message,
+      note: this.lastNote ?? undefined,
+    };
+  }
+
+  setCustomPath(raw: string | null | undefined): BrowserAvailability {
+    this.ensureConfigLoaded();
+    const cleaned = typeof raw === 'string' ? raw.trim().replace(/^["']|["']$/g, '').trim() : '';
+    if (!cleaned) {
+      try {
+        fs.rmSync(this.configPath, { force: true });
+      } catch (err) {
+        throw new SourceError('NOT_CONFIGURED', `清除自定义浏览器配置失败：${(err as Error).message}`);
+      }
+      this.customPath = null;
+      this.configWarning = null;
+      this.resetCaches();
+      return this.availability();
+    }
+    const resolved = resolveBrowserExecutable(cleaned);
+    let isFile = false;
+    try {
+      isFile = Boolean(resolved) && fs.statSync(resolved).isFile();
+    } catch {
+      isFile = false;
+    }
+    if (!isFile) {
+      throw new SourceError(
+        'NOT_CONFIGURED',
+        `浏览器路径不存在或不是可执行文件：${cleaned}（请填写任意 Chromium 内核浏览器的 .exe 完整路径）`,
+      );
+    }
+    try {
+      fs.mkdirSync(path.dirname(this.configPath), { recursive: true });
+      fs.writeFileSync(
+        this.configPath,
+        `${JSON.stringify({ executablePath: resolved }, null, 2)}\n`,
+        'utf8',
+      );
+    } catch (err) {
+      throw new SourceError('NOT_CONFIGURED', `保存浏览器配置失败：${(err as Error).message}`);
+    }
+    this.customPath = resolved;
+    this.configWarning = null;
+    this.resetCaches();
+    return this.availability();
+  }
+
+  refresh(): BrowserAvailability {
+    this.customPath = undefined;
+    this.configWarning = null;
+    this.resetCaches();
+    return this.availability();
+  }
+
+  private ensureAvailable(): void {
+    const avail = this.availability();
+    if (!avail.available) throw new SourceError('UNSUPPORTED', avail.message);
   }
 
   profileDirFor(sourceId: string): string {
     return path.join(PROFILE_DIR, sourceId.replace(/[^a-zA-Z0-9_-]/g, '_'));
   }
 
-  private async launch(sourceId: string, headless: boolean): Promise<BrowserContext> {
-    const info = this.getBrowserInfo();
-    if (!info) throw new SourceError('NOT_CONFIGURED', '未找到可用的 Edge 或 Chrome 浏览器');
-    const profileDir = this.profileDirFor(sourceId);
-    await fs.promises.mkdir(profileDir, { recursive: true });
+  private async launchCandidate(
+    candidate: BrowserCandidate,
+    profileDir: string,
+    headless: boolean,
+  ): Promise<BrowserContext> {
     const options: Parameters<typeof chromium.launchPersistentContext>[1] = {
       headless,
       locale: 'zh-CN',
       viewport: headless ? { width: 1280, height: 860 } : null,
       acceptDownloads: false,
+      timeout: 15000,
+      executablePath: candidate.path,
       args: [
         '--disable-blink-features=AutomationControlled',
         '--no-first-run',
@@ -96,15 +289,81 @@ export class BrowserManager {
         '--disable-session-crashed-bubble',
       ],
     };
-    if (info.channel) options.channel = info.channel;
-    if (info.executablePath) options.executablePath = info.executablePath;
     const proxy = loadPolicy().proxy;
     if (proxy) options.proxy = { server: proxy };
-    try {
-      return await chromium.launchPersistentContext(profileDir, options);
-    } catch (err) {
-      throw new SourceError('NOT_CONFIGURED', `启动浏览器失败：${(err as Error).message}`);
+    return await chromium.launchPersistentContext(profileDir, options);
+  }
+
+  private async launch(sourceId: string, headless: boolean): Promise<BrowserContext> {
+    const detection = this.getDetection();
+    const candidates = detection.candidates;
+    if (candidates.length === 0) {
+      throw new SourceError('UNSUPPORTED', this.availability().message);
     }
+    const now = Date.now();
+    const primary: BrowserCandidate[] = [];
+    const secondary: BrowserCandidate[] = [];
+    for (const candidate of candidates) {
+      if (this.isFreshFailure(candidate.path, now)) secondary.push(candidate);
+      else primary.push(candidate);
+    }
+    if (this.activePath) {
+      const activeKey = normalizedKey(this.activePath);
+      const idx = primary.findIndex((c) => normalizedKey(c.path) === activeKey);
+      if (idx > 0) {
+        const [active] = primary.splice(idx, 1);
+        primary.unshift(active);
+      }
+    }
+    const order = primary.length > 0 ? [...primary, ...secondary] : [...secondary];
+    const profileDir = this.profileDirFor(sourceId);
+    await fs.promises.mkdir(profileDir, { recursive: true });
+    const failuresThisRound: Array<{ candidate: BrowserCandidate; message: string }> = [];
+    for (const candidate of order) {
+      let context: BrowserContext | null = null;
+      let lastError: unknown;
+      for (let attempt = 0; attempt < 2; attempt++) {
+        try {
+          context = await this.launchCandidate(candidate, profileDir, headless);
+          break;
+        } catch (err) {
+          lastError = err;
+          const msg = summarizeLaunchError(err);
+          // 部分国产浏览器首次初始化配置目录时会自行退出一次，重试一次即可恢复
+          if (
+            attempt === 0 &&
+            /Target page, context or browser has been closed|browser has been closed|crash/i.test(msg)
+          ) {
+            await new Promise((resolve) => setTimeout(resolve, 300));
+            continue;
+          }
+          break;
+        }
+      }
+      if (context) {
+        this.failures.delete(normalizedKey(candidate.path));
+        this.activePath = candidate.path;
+        this.lastNote =
+          failuresThisRound.length > 0
+            ? `${failuresThisRound[0].candidate.name} 启动失败，已自动改用 ${candidate.name}`
+            : null;
+        return context;
+      }
+      const message = summarizeLaunchError(lastError);
+      this.failures.set(normalizedKey(candidate.path), { at: Date.now(), message });
+      failuresThisRound.push({ candidate, message });
+      if (this.activePath && normalizedKey(this.activePath) === normalizedKey(candidate.path)) {
+        this.activePath = null;
+      }
+      console.warn(`[browser] ${candidate.name}（${candidate.path}）启动失败：${message}`);
+    }
+    this.activePath = null;
+    this.lastNote = null;
+    const detail = failuresThisRound.map((f) => `${f.candidate.name}：${f.message}`).join('；');
+    throw new SourceError(
+      'UNSUPPORTED',
+      `浏览器启动失败（已尝试 ${order.length} 个候选）：${detail}。规则/插件书源、内置阅读与静态在线阅读仍可正常使用；请安装或修复任意 Chromium 内核浏览器（Edge、Chrome、360、QQ、搜狗、夸克等），或在「书源与登录」页填写其他浏览器路径后点击“重新检测”。`,
+    );
   }
 
   private async withProfileLock<T>(sourceId: string, fn: () => Promise<T>): Promise<T> {
@@ -159,6 +418,7 @@ export class BrowserManager {
   async openLogin(manifest: SourceManifest): Promise<{ opened: boolean; message: string }> {
     const loginUrl = manifest.auth?.loginUrl || manifest.homepage;
     if (!loginUrl) throw new SourceError('NOT_CONFIGURED', '该书源未配置登录地址');
+    this.ensureAvailable();
     if (this.activeVisible) await this.closeActiveVisible();
     return this.withProfileLock(manifest.id, async () => {
       const context = await this.launch(manifest.id, false);
@@ -198,6 +458,7 @@ export class BrowserManager {
     if (url.protocol !== 'http:' && url.protocol !== 'https:') {
       throw new SourceError('URL_BLOCKED', '阅读地址只允许 http/https');
     }
+    this.ensureAvailable();
     if (this.activeVisible) await this.closeActiveVisible();
     return this.withProfileLock(manifest.id, async () => {
       const context = await this.launch(manifest.id, false);
@@ -234,6 +495,7 @@ export class BrowserManager {
       cookies = (await active.context.cookies()) as BrowserCookie[];
       await this.closeActiveVisible();
     } else {
+      this.ensureAvailable();
       cookies = await this.withProfileLock(manifest.id, async () => {
         const context = await this.launch(manifest.id, true);
         try {
@@ -252,6 +514,7 @@ export class BrowserManager {
     if (active && active.sourceId === sourceId) {
       throw new SourceError('UNSUPPORTED', '该源有浏览器窗口正打开（登录/阅读），请先关闭窗口再搜索');
     }
+    this.ensureAvailable();
     return this.withProfileLock(sourceId, async () => {
       const context = await this.launch(sourceId, true);
       try {
@@ -268,3 +531,5 @@ export class BrowserManager {
     await this.closeActiveVisible();
   }
 }
+
+export type { BrowserSource };

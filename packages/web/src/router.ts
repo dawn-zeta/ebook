@@ -7,6 +7,7 @@ import PolicyView from './views/PolicyView.vue';
 import BackupView from './views/BackupView.vue';
 import UpdateView from './views/UpdateView.vue';
 import ReaderView from './views/ReaderView.vue';
+import OnlineReaderView from './views/OnlineReaderView.vue';
 
 export const router = createRouter({
   history: createWebHistory(),
@@ -19,6 +20,7 @@ export const router = createRouter({
     { path: '/backup', name: 'backup', component: BackupView },
     { path: '/update', name: 'update', component: UpdateView },
     { path: '/read/:id', name: 'reader', component: ReaderView },
+    { path: '/online-read', name: 'online-read', component: OnlineReaderView },
     { path: '/:pathMatch(.*)*', redirect: '/' },
   ],
   scrollBehavior(_to, _from, savedPosition) {

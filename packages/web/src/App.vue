@@ -35,7 +35,7 @@ onMounted(async () => {
     <main class="app-main">
       <div v-if="healthError" class="error-box banner">本地服务连接失败：{{ healthError }}</div>
       <div v-else-if="browser && !browser.available" class="warn-box banner">
-        未检测到可用的系统浏览器：{{ browser.message }}。搜索中的门户源与登录窗口将不可用，可在「书源与登录」查看详情。
+        未检测到可用的 Chromium 内核浏览器：门户书源检索、登录窗口和需要脚本渲染的在线阅读会跳过或给出提示；规则/插件书源、内置阅读与静态在线阅读不受影响。可安装任意 Chromium 内核浏览器，或在「书源与登录」页填写浏览器路径。
       </div>
       <RouterView />
     </main>

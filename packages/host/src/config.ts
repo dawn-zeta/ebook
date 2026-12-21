@@ -31,12 +31,14 @@ export const DOWNLOAD_DIR = process.env.EBOOK_DOWNLOAD_DIR
 export const PLUGIN_DIR = path.join(DATA_DIR, 'plugins');
 export const RULE_DIR = path.join(DATA_DIR, 'rules');
 export const PORTAL_DIR = path.join(DATA_DIR, 'portals');
+export const CUSTOM_DIR = path.join(DATA_DIR, 'custom');
 export const SESSION_DIR = path.join(DATA_DIR, 'sessions');
 export const PROFILE_DIR = path.join(DATA_DIR, 'profiles');
 export const BACKUP_DIR = path.join(DATA_DIR, 'backups');
 export const DB_PATH = path.join(DATA_DIR, 'ebook.sqlite');
 export const STATE_PATH = path.join(DATA_DIR, 'sources-state.json');
 export const POLICY_PATH = path.join(DATA_DIR, 'policy.json');
+export const BROWSER_CONFIG_PATH = path.join(DATA_DIR, 'browser.json');
 export const WEB_DIST = process.env.EBOOK_WEB_DIST
   ? path.resolve(process.env.EBOOK_WEB_DIST)
   : path.join(ROOT_DIR, 'packages/web/dist');
