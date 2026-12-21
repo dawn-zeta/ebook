@@ -86,6 +86,7 @@ export class PluginRuntime implements SourceRuntime {
       cwd: ROOT_DIR,
       execArgv: ['--max-old-space-size=256'],
       stdio: ['ignore', 'ignore', 'pipe', 'ipc'],
+      windowsHide: true,
       env: {
         SystemRoot: process.env.SystemRoot ?? '',
         PATH: process.env.PATH ?? '',
