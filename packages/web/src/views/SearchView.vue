@@ -6,13 +6,33 @@ import {
   errorMessage,
   LICENSE_LABEL,
   SOURCE_TYPE_LABEL,
-  type AggregateSearchResult,
   type Book,
   type DownloadOption,
   type LicenseCode,
   type SourceSearchStatus,
   type SourceStatus,
 } from '../api';
+
+interface SourceChip {
+  sourceId: string;
+  name: string;
+  type: SourceSearchStatus['type'];
+  experimental?: boolean;
+  status: SourceSearchStatus['status'] | 'pending';
+  count: number;
+  elapsedMs?: number;
+  message?: string;
+}
+
+type SearchStreamEvent =
+  | {
+      type: 'start';
+      keyword: string;
+      page: number;
+      sources: Array<{ sourceId: string; name: string; type: SourceSearchStatus['type']; experimental?: boolean }>;
+    }
+  | { type: 'source'; status: SourceSearchStatus; books: Book[] }
+  | { type: 'done' };
 
 const route = useRoute();
 const router = useRouter();
@@ -22,7 +42,10 @@ const keyword = ref('');
 const page = ref(1);
 const loading = ref(false);
 const error = ref('');
-const result = ref<AggregateSearchResult | null>(null);
+const hasSearch = ref(false);
+const finished = ref(false);
+const books = ref<Book[]>([]);
+const sourceChips = ref<SourceChip[]>([]);
 const sourceMap = ref<Record<string, SourceStatus>>({});
 const failedCovers = ref<Record<string, boolean>>({});
 const busyDownload = ref('');
@@ -42,12 +65,18 @@ const STATUS_LABEL: Record<SourceSearchStatus['status'], string> = {
   error: '失败',
 };
 
-function statusClass(status: SourceSearchStatus['status']): string {
+function statusLabel(status: SourceChip['status']): string {
+  return status === 'pending' ? '检索中' : STATUS_LABEL[status];
+}
+
+function statusClass(status: SourceChip['status']): string {
   switch (status) {
     case 'ok':
       return 'badge-ok';
     case 'empty':
       return 'badge-muted';
+    case 'pending':
+      return 'badge-pending';
     case 'skipped':
       return 'badge-muted';
     case 'login-required':
@@ -61,10 +90,16 @@ function statusClass(status: SourceSearchStatus['status']): string {
   }
 }
 
-function chipText(s: SourceSearchStatus): string {
+function chipText(s: SourceChip): string {
+  if (s.status === 'pending') return '检索中…';
   if (s.status === 'ok') return `${s.count} 条`;
   if (s.status === 'skipped') return s.message?.includes('禁用') ? '已停用' : '需官网';
   return STATUS_LABEL[s.status];
+}
+
+function chipTitle(s: SourceChip): string {
+  if (s.status === 'pending') return `${s.name}：正在检索`;
+  return `${s.name}：${STATUS_LABEL[s.status]}${s.message ? ' · ' + s.message : ''}（${s.elapsedMs ?? 0} ms）`;
 }
 
 function licenseClass(license: LicenseCode): string {
@@ -93,7 +128,10 @@ function isPortalBook(book: Book): boolean {
   return Boolean(book.portal || book.onlineReadUrl);
 }
 
-const notableSources = computed(() => (result.value?.sources ?? []).filter((s) => s.status !== 'ok' && s.status !== 'empty'));
+const notableSources = computed(() =>
+  sourceChips.value.filter((s) => s.status !== 'pending' && s.status !== 'ok' && s.status !== 'empty'),
+);
+const pendingCount = computed(() => sourceChips.value.filter((s) => s.status === 'pending').length);
 
 async function loadSources() {
   try {
@@ -108,20 +146,99 @@ async function loadSources() {
 
 async function runSearch(q: string, p: number) {
   if (controller) controller.abort();
-  controller = new AbortController();
+  const ctrl = new AbortController();
+  controller = ctrl;
   loading.value = true;
   error.value = '';
+  hasSearch.value = true;
+  finished.value = false;
+  books.value = [];
+  sourceChips.value = [];
+  failedCovers.value = {};
+  downloadFeedback.value = {};
+  portalFeedback.value = {};
+  portalError.value = {};
+
+  const applyEvent = (evt: SearchStreamEvent) => {
+    if (controller !== ctrl) return;
+    if (evt.type === 'start') {
+      sourceChips.value = evt.sources.map((s) => ({ ...s, status: 'pending' as const, count: 0 }));
+      return;
+    }
+    if (evt.type === 'source') {
+      const next = sourceChips.value.slice();
+      const idx = next.findIndex((s) => s.sourceId === evt.status.sourceId);
+      const chip: SourceChip = { ...evt.status, experimental: evt.status.experimental ?? next[idx]?.experimental };
+      if (idx >= 0) next[idx] = chip;
+      else next.push(chip);
+      sourceChips.value = next;
+      if (evt.books.length > 0) books.value = [...books.value, ...evt.books];
+      return;
+    }
+    finished.value = true;
+  };
+
   try {
-    const data = await api<AggregateSearchResult>(`/api/search?q=${encodeURIComponent(q)}&page=${p}`, {
-      signal: controller.signal,
+    const res = await fetch(`/api/search/stream?q=${encodeURIComponent(q)}&page=${p}`, {
+      signal: ctrl.signal,
+      headers: { Accept: 'application/x-ndjson' },
     });
-    result.value = data;
+    if (!res.ok) {
+      let message = `请求失败（HTTP ${res.status}）`;
+      try {
+        const payload = (await res.json()) as { error?: { message?: string } };
+        if (payload?.error?.message) message = payload.error.message;
+      } catch {
+        // 非 JSON 错误响应时沿用默认提示
+      }
+      throw new Error(message);
+    }
+    if (!res.body) throw new Error('当前环境不支持流式搜索响应');
+    const reader = res.body.getReader();
+    const decoder = new TextDecoder();
+    let buffer = '';
+    let gotDone = false;
+    for (;;) {
+      const { value, done } = await reader.read();
+      if (done) break;
+      if (controller !== ctrl) {
+        await reader.cancel().catch(() => {});
+        break;
+      }
+      buffer += decoder.decode(value, { stream: true });
+      let nl = buffer.indexOf('\n');
+      while (nl >= 0 && controller === ctrl) {
+        const line = buffer.slice(0, nl).trim();
+        buffer = buffer.slice(nl + 1);
+        if (line) {
+          const evt = JSON.parse(line) as SearchStreamEvent;
+          if (evt.type === 'done') gotDone = true;
+          applyEvent(evt);
+        }
+        nl = buffer.indexOf('\n');
+      }
+    }
+    if (controller === ctrl) {
+      buffer += decoder.decode();
+      const rest = buffer.trim();
+      if (rest) {
+        const evt = JSON.parse(rest) as SearchStreamEvent;
+        if (evt.type === 'done') gotDone = true;
+        applyEvent(evt);
+      }
+      if (!gotDone) finished.value = true;
+    }
   } catch (err) {
-    if ((err as Error).name !== 'AbortError') {
+    if (controller === ctrl && (err as Error).name !== 'AbortError') {
       error.value = errorMessage(err);
     }
   } finally {
-    loading.value = false;
+    if (controller === ctrl) {
+      loading.value = false;
+      if (error.value) {
+        sourceChips.value = sourceChips.value.map((s) => (s.status === 'pending' ? { ...s, status: 'error', message: '请求中断，未返回结果' } : s));
+      }
+    }
   }
 }
 
@@ -210,8 +327,14 @@ watch(
     if (q) {
       await runSearch(q, p);
     } else {
-      if (controller) controller.abort();
-      result.value = null;
+      if (controller) {
+        controller.abort();
+        controller = null;
+      }
+      hasSearch.value = false;
+      finished.value = false;
+      books.value = [];
+      sourceChips.value = [];
       error.value = '';
       loading.value = false;
     }
@@ -247,45 +370,52 @@ onBeforeUnmount(() => {
         placeholder="输入书名、作者或关键词，例如：Alice / 鲁迅 / 社会学"
         aria-label="搜索关键词"
       />
-      <button class="btn btn-primary" type="submit" :disabled="loading || !keywordInput.trim()">
+      <button class="btn btn-primary" type="submit" :disabled="!keywordInput.trim()">
         {{ loading ? '搜索中…' : '搜索' }}
       </button>
     </form>
 
-    <div v-if="result" class="source-strip">
-      <span class="muted small">各书源状态：</span>
-      <span
-        v-for="s in result.sources"
-        :key="s.sourceId"
-        class="badge"
-        :class="statusClass(s.status)"
-        :title="`${s.name}：${STATUS_LABEL[s.status]}${s.message ? ' · ' + s.message : ''}（${s.elapsedMs} ms）`"
-      >
-        {{ s.name }} · {{ chipText(s) }}
-      </span>
-    </div>
-
-    <div v-if="notableSources.length" class="source-notes">
-      <div v-for="s in notableSources" :key="s.sourceId" class="small muted">
-        <strong>{{ s.name }}</strong>（{{ STATUS_LABEL[s.status] }}）：{{ s.message || '无详细信息' }}
+    <template v-if="hasSearch">
+      <div v-if="sourceChips.length" class="source-strip">
+        <span class="muted small">
+          各书源状态{{ loading ? `（已完成 ${sourceChips.length - pendingCount}/${sourceChips.length}）` : '' }}：
+        </span>
+        <span
+          v-for="s in sourceChips"
+          :key="s.sourceId"
+          class="badge"
+          :class="statusClass(s.status)"
+          :title="chipTitle(s)"
+        >
+          {{ s.name }} · {{ chipText(s) }}
+        </span>
       </div>
-    </div>
 
-    <div v-if="loading" class="card loading-card">
-      <span class="spin"></span>
-      正在并行检索各书源，门户书源需要渲染网页，可能需要数秒…
-    </div>
+      <div v-if="notableSources.length" class="source-notes">
+        <div v-for="s in notableSources" :key="s.sourceId" class="small muted">
+          <strong>{{ s.name }}</strong>（{{ statusLabel(s.status) }}）：{{ s.message || '无详细信息' }}
+        </div>
+      </div>
 
-    <div v-else-if="error" class="error-box">{{ error }}</div>
+      <div v-if="error" class="error-box">{{ error }}</div>
 
-    <template v-else-if="result">
-      <div v-if="result.books.length === 0" class="card empty">
+      <div v-if="loading && books.length === 0 && !error" class="card loading-card">
+        <span class="spin"></span>
+        正在并行检索各书源，哪个先返回就先展示，无需等待全部完成…
+      </div>
+
+      <div v-if="loading && books.length > 0 && pendingCount > 0" class="stream-status small muted">
+        <span class="spin"></span>
+        仍有 {{ pendingCount }} 个书源检索中，返回后会继续追加到下方
+      </div>
+
+      <div v-if="finished && !error && books.length === 0" class="card empty">
         <h3>没有找到结果</h3>
         <p>可以尝试更换关键词，或检查「书源与登录」中各书源是否启用、是否处于冷却状态。</p>
       </div>
 
-      <div v-else class="book-list">
-        <article v-for="book in result.books" :key="book.id" class="card book-card">
+      <div v-if="books.length > 0" class="book-list">
+        <article v-for="book in books" :key="book.id" class="card book-card">
           <div class="cover-wrap">
             <img
               v-if="book.cover && !failedCovers[book.id]"
@@ -361,10 +491,10 @@ onBeforeUnmount(() => {
         </article>
       </div>
 
-      <div v-if="result.books.length > 0 || page > 1" class="pager">
-        <button class="btn" :disabled="page <= 1 || loading" @click="goPage(page - 1)">上一页</button>
+      <div v-if="books.length > 0 || page > 1" class="pager">
+        <button class="btn" :disabled="page <= 1" @click="goPage(page - 1)">上一页</button>
         <span class="muted">第 {{ page }} 页</span>
-        <button class="btn" :disabled="page >= 20 || loading || result.books.length === 0" @click="goPage(page + 1)">下一页</button>
+        <button class="btn" :disabled="page >= 20 || books.length === 0" @click="goPage(page + 1)">下一页</button>
       </div>
     </template>
 
@@ -423,6 +553,19 @@ onBeforeUnmount(() => {
   gap: 10px;
   color: var(--ink-soft);
   padding: 22px;
+}
+
+.stream-status {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  margin-top: 10px;
+}
+
+.badge-pending {
+  background: var(--bg-soft);
+  color: var(--muted);
+  border-color: var(--line);
 }
 
 .book-list {

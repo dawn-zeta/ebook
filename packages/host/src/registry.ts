@@ -67,6 +67,18 @@ export interface AggregateSearchResult {
   sources: SourceSearchStatus[];
 }
 
+export interface SearchSourceTarget {
+  sourceId: string;
+  name: string;
+  type: SourceType;
+  experimental?: boolean;
+}
+
+export interface SourceSearchOutcome {
+  status: SourceSearchStatus;
+  books: Book[];
+}
+
 interface BuiltSource {
   id: string;
   kind: SourceType;
@@ -472,55 +484,23 @@ export class SourceRegistry {
     }
   }
 
+  searchTargets(): SearchSourceTarget[] {
+    return this.entries.map((entry) => ({
+      sourceId: entry.id,
+      name: entry.runtime?.manifest.name ?? entry.id,
+      type: entry.kind,
+      experimental: Boolean(entry.runtime?.manifest.experimental),
+    }));
+  }
+
+  searchEach(keyword: string, page = 1): Array<Promise<SourceSearchOutcome>> {
+    const kw = keyword.trim();
+    return this.entries.map((entry) => this.searchEntry(entry, kw, page));
+  }
+
   async search(keyword: string, page = 1): Promise<AggregateSearchResult> {
     const kw = keyword.trim();
-    const results = await Promise.all(
-      this.entries.map(async (entry): Promise<{ status: SourceSearchStatus; books: Book[] }> => {
-        const name = entry.runtime?.manifest.name ?? entry.id;
-        const type = entry.kind;
-        const started = Date.now();
-        const base = { sourceId: entry.id, name, type, experimental: Boolean(entry.runtime?.manifest.experimental) };
-        const fail = (status: SourceSearchStatus['status'], message: string, count = 0) => ({
-          status: { ...base, status, count, elapsedMs: Date.now() - started, message },
-          books: [] as Book[],
-        });
-        if (!entry.runtime) return fail('error', `书源配置无效：${entry.errors.join('；') || '未知错误'}`);
-        if (!entry.enabled) return fail('skipped', '已禁用');
-        const cooldown = this.http.getCooldown(entry.id);
-        if (cooldown.active) {
-          return fail('cooldown', cooldown.reason || '该源处于冷却中，稍后再试');
-        }
-        const manifest = entry.runtime.manifest;
-        const timeoutMs = manifest.timeoutMs ?? (entry.kind === 'portal' ? PORTAL_TIMEOUT_MS : SOURCE_TIMEOUT_MS);
-        try {
-          const res: SearchPage = await withTimeout(entry.runtime.search({ keyword: kw, page }), timeoutMs, name);
-          const books = Array.isArray(res.books) ? res.books.filter((b) => b && b.id && b.title) : [];
-          this.cacheBooks(books);
-          if (books.length > 0) this.recordLog(entry.id, `搜索“${kw}”返回 ${books.length} 条`);
-          return {
-            status: {
-              ...base,
-              status: books.length > 0 ? 'ok' : 'empty',
-              count: books.length,
-              elapsedMs: Date.now() - started,
-              message: books.length > 0 ? undefined : '没有匹配结果',
-            },
-            books,
-          };
-        } catch (err) {
-          const se = toSourceError(err);
-          this.recordLog(entry.id, `搜索失败：${se.message}`);
-          if (se.code === 'LOGIN_REQUIRED') {
-            entry.sessionCache = { at: Date.now(), result: { loggedIn: false, message: se.message } };
-            return fail('login-required', se.message);
-          }
-          if (se.code === 'TIMEOUT') return fail('timeout', se.message);
-          if (se.code === 'RATE_LIMITED' || se.code === 'VERIFY_REQUIRED') return fail('cooldown', se.message);
-          if (se.code === 'UNSUPPORTED') return fail('skipped', se.message);
-          return fail('error', se.message);
-        }
-      }),
-    );
+    const results = await Promise.all(this.searchEach(kw, page));
     const books: Book[] = [];
     const sources: SourceSearchStatus[] = [];
     for (const r of results) {
@@ -528,6 +508,52 @@ export class SourceRegistry {
       books.push(...r.books);
     }
     return { keyword: kw, page, books, sources };
+  }
+
+  private async searchEntry(entry: SourceEntry, kw: string, page: number): Promise<SourceSearchOutcome> {
+    const name = entry.runtime?.manifest.name ?? entry.id;
+    const type = entry.kind;
+    const started = Date.now();
+    const base = { sourceId: entry.id, name, type, experimental: Boolean(entry.runtime?.manifest.experimental) };
+    const fail = (status: SourceSearchStatus['status'], message: string, count = 0): SourceSearchOutcome => ({
+      status: { ...base, status, count, elapsedMs: Date.now() - started, message },
+      books: [],
+    });
+    if (!entry.runtime) return fail('error', `书源配置无效：${entry.errors.join('；') || '未知错误'}`);
+    if (!entry.enabled) return fail('skipped', '已禁用');
+    const cooldown = this.http.getCooldown(entry.id);
+    if (cooldown.active) {
+      return fail('cooldown', cooldown.reason || '该源处于冷却中，稍后再试');
+    }
+    const manifest = entry.runtime.manifest;
+    const timeoutMs = manifest.timeoutMs ?? (entry.kind === 'portal' ? PORTAL_TIMEOUT_MS : SOURCE_TIMEOUT_MS);
+    try {
+      const res: SearchPage = await withTimeout(entry.runtime.search({ keyword: kw, page }), timeoutMs, name);
+      const books = Array.isArray(res.books) ? res.books.filter((b) => b && b.id && b.title) : [];
+      this.cacheBooks(books);
+      if (books.length > 0) this.recordLog(entry.id, `搜索“${kw}”返回 ${books.length} 条`);
+      return {
+        status: {
+          ...base,
+          status: books.length > 0 ? 'ok' : 'empty',
+          count: books.length,
+          elapsedMs: Date.now() - started,
+          message: books.length > 0 ? undefined : '没有匹配结果',
+        },
+        books,
+      };
+    } catch (err) {
+      const se = toSourceError(err);
+      this.recordLog(entry.id, `搜索失败：${se.message}`);
+      if (se.code === 'LOGIN_REQUIRED') {
+        entry.sessionCache = { at: Date.now(), result: { loggedIn: false, message: se.message } };
+        return fail('login-required', se.message);
+      }
+      if (se.code === 'TIMEOUT') return fail('timeout', se.message);
+      if (se.code === 'RATE_LIMITED' || se.code === 'VERIFY_REQUIRED') return fail('cooldown', se.message);
+      if (se.code === 'UNSUPPORTED') return fail('skipped', se.message);
+      return fail('error', se.message);
+    }
   }
 
   setEnabled(sourceId: string, enabled: boolean): SourceStatus {

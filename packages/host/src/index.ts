@@ -4,7 +4,7 @@ import Fastify, { type FastifyReply, type FastifyRequest } from 'fastify';
 import fastifyStatic from '@fastify/static';
 import { APP_VERSION, BACKUP_DIR, DATA_DIR, DOWNLOAD_DIR, HOST, PORT, ROOT_DIR, WEB_DIST } from './config.ts';
 import { AppDb, type ReaderProgress } from './db.ts';
-import { SourceError } from './errors.ts';
+import { SourceError, toSourceError } from './errors.ts';
 import { HttpClient } from './http-client.ts';
 import { SessionStore } from './session-store.ts';
 import { BrowserManager } from './browser-manager.ts';
@@ -36,6 +36,14 @@ const MIME: Record<string, string> = {
 function bodyAs<T extends object>(request: FastifyRequest): Partial<T> {
   const b = request.body;
   return b && typeof b === 'object' ? (b as Partial<T>) : {};
+}
+
+function parseSearchQuery(query: { q?: string; page?: string }): { keyword: string; page: number } {
+  const keyword = String(query.q ?? '').trim();
+  if (!keyword) throw new SourceError('NOT_CONFIGURED', '请输入搜索关键词');
+  if (keyword.length > 100) throw new SourceError('NOT_CONFIGURED', '搜索关键词过长');
+  const page = Math.max(1, Math.min(20, Number.parseInt(String(query.page ?? '1'), 10) || 1));
+  return { keyword, page };
 }
 
 function errorStatus(code: string): number {
@@ -259,12 +267,63 @@ async function main(): Promise<void> {
   });
 
   app.get('/api/search', async (request) => {
-    const q = request.query as { q?: string; page?: string };
-    const keyword = String(q.q ?? '').trim();
-    if (!keyword) throw new SourceError('NOT_CONFIGURED', '请输入搜索关键词');
-    if (keyword.length > 100) throw new SourceError('NOT_CONFIGURED', '搜索关键词过长');
-    const page = Math.max(1, Math.min(20, Number.parseInt(String(q.page ?? '1'), 10) || 1));
+    const { keyword, page } = parseSearchQuery(request.query as { q?: string; page?: string });
     return registry.search(keyword, page);
+  });
+
+  app.get('/api/search/stream', async (request, reply) => {
+    const { keyword, page } = parseSearchQuery(request.query as { q?: string; page?: string });
+    reply.hijack();
+    const raw = reply.raw;
+    raw.writeHead(200, {
+      'Content-Type': 'application/x-ndjson; charset=utf-8',
+      'Cache-Control': 'no-cache, no-transform',
+      'X-Accel-Buffering': 'no',
+    });
+    let closed = false;
+    raw.on('close', () => {
+      closed = true;
+    });
+    raw.on('error', () => {
+      closed = true;
+    });
+    const send = (event: unknown) => {
+      if (closed || raw.writableEnded || raw.destroyed) return;
+      raw.write(`${JSON.stringify(event)}\n`);
+    };
+    try {
+      const targets = registry.searchTargets();
+      send({ type: 'start', keyword, page, sources: targets });
+      const tasks = registry.searchEach(keyword, page);
+      await Promise.all(
+        tasks.map(async (task, i) => {
+          try {
+            const outcome = await task;
+            send({ type: 'source', ...outcome });
+          } catch (err) {
+            const target = targets[i];
+            const se = toSourceError(err);
+            send({
+              type: 'source',
+              status: {
+                sourceId: target.sourceId,
+                name: target.name,
+                type: target.type,
+                experimental: target.experimental,
+                status: 'error',
+                count: 0,
+                elapsedMs: 0,
+                message: se.message,
+              },
+              books: [],
+            });
+          }
+        }),
+      );
+      send({ type: 'done' });
+    } finally {
+      if (!closed && !raw.writableEnded) raw.end();
+    }
   });
 
   app.get('/api/downloads', async () => ({ downloads: db.listDownloads(100) }));

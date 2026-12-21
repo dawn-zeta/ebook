@@ -147,7 +147,8 @@ downloads/                 # 下载的电子书（按书源分目录）
 | `GET /api/health` | 健康检查（版本、浏览器可用性、当前可见窗口） |
 | `GET /api/update/check?force=1` | 检查更新（对照 GitHub Releases 最新版本与安装包资产；`force=1` 忽略缓存） |
 | `POST /api/system/open-external` | 调用系统浏览器打开 GitHub 发布相关链接（桌面版使用，仅允许 GitHub 域名） |
-| `GET /api/search?q=&page=` | 聚合搜索 |
+| `GET /api/search?q=&page=` | 聚合搜索（等待全部书源完成后一次性返回） |
+| `GET /api/search/stream?q=&page=` | 流式聚合搜索（NDJSON：`start` 含全部书源 → 每个书源完成即推送一条 `source`，含状态与书目 → 最后 `done`） |
 | `POST /api/downloads` / `GET /api/downloads` / `POST /api/downloads/:id/retry` | 下载任务管理 |
 | `GET /api/library`、`/api/library/:id/file`、`PUT /api/library/:id/progress`、`DELETE /api/library/:id` | 图书馆与阅读进度 |
 | `GET /api/sources`、`POST /api/sources/:id/(enable\|disable\|reload\|verify-session\|cookie\|token\|login\|login/complete\|login/cancel\|clear-session\|clear-cooldown\|open-reader)` | 书源与登录会话 |
