@@ -11,7 +11,8 @@ export interface Policy {
 }
 
 export const DEFAULT_POLICY: Policy = {
-  userAgent: 'EBook/0.1 (local personal reader)',
+  userAgent:
+    'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36',
   defaultRps: 1,
   requestTimeoutMs: 15000,
   cacheTtlMs: 10 * 60 * 1000,

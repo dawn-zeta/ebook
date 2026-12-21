@@ -4,6 +4,7 @@ import type { AuthConfig, Book, LicenseCode, SearchPage, SearchQuery, SessionChe
 import type { BrowserManager } from './browser-manager.ts';
 import { PORTAL_DIR } from './config.ts';
 import { SourceError } from './errors.ts';
+import { looksLikeVerificationText } from './http-client.ts';
 import { hostOf } from './url-safety.ts';
 import type { SourceRuntime } from './source-types.ts';
 
@@ -113,10 +114,16 @@ export class PortalRuntime implements SourceRuntime {
   kind = 'portal' as const;
   spec: PortalSpec;
   private browser: BrowserManager;
+  private onRisk?: (url: string, kind: 'verify' | 'rate', reason: string) => void;
 
-  constructor(spec: PortalSpec, browser: BrowserManager) {
+  constructor(
+    spec: PortalSpec,
+    browser: BrowserManager,
+    onRisk?: (url: string, kind: 'verify' | 'rate', reason: string) => void,
+  ) {
     this.spec = spec;
     this.browser = browser;
+    this.onRisk = onRisk;
     const searchHost = hostOf(spec.search.url.replace(/\{\{[^}]+\}\}/g, 'x'));
     const domains = new Set<string>((spec.domains ?? []).map((d) => d.toLowerCase()));
     for (const raw of [spec.homepage, spec.auth.loginUrl, searchHost]) {
@@ -266,6 +273,11 @@ export class PortalRuntime implements SourceRuntime {
     });
 
     if (outcome.items.length === 0) {
+      if (looksLikeVerificationText('', outcome.bodyText)) {
+        const reason = '门户检索页面要求人机验证';
+        this.onRisk?.(outcome.finalUrl || url, 'verify', reason);
+        throw new SourceError('VERIFY_REQUIRED', '站点要求人机验证，请稍后再试或直接在浏览器中打开官网页面');
+      }
       const looksLogin = /login|signin|passport/i.test(outcome.finalUrl) || /登录|扫码/.test(outcome.bodyText);
       if (looksLogin) {
         throw new SourceError('LOGIN_REQUIRED', '需要先登录该站点（请在书源管理页打开登录窗口）');

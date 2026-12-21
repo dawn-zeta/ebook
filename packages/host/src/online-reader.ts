@@ -1,9 +1,11 @@
 import * as cheerio from 'cheerio';
+import { LRUCache } from 'lru-cache';
 import type { AnyNode, Element } from 'domhandler';
 import type { DownloadOption, SourceManifest } from '../../sdk/src/index.ts';
 import type { BrowserManager } from './browser-manager.ts';
 import { SourceError, toSourceError } from './errors.ts';
-import type { HttpClient, SourceProfile } from './http-client.ts';
+import { looksLikeVerificationText, type HttpClient, type SourceProfile } from './http-client.ts';
+import { loadPolicy } from './policy.ts';
 import { assertUrlAllowed, isHostInDomains, isReadHostAllowed } from './url-safety.ts';
 
 export interface OnlineReadResult {
@@ -38,6 +40,7 @@ const MAX_OUTPUT_CHARS = 700_000;
 const MIN_STATIC_TEXT = 180;
 const MIN_USEFUL_TEXT = 40;
 const MAX_TEXT_SAMPLE = 4000;
+const renderedPageCache = new LRUCache<string, OnlineReadResult>({ max: 40 });
 
 const DROP_TAGS = new Set([
   'script',
@@ -250,6 +253,46 @@ function hasNoiseToken(el: Element): boolean {
   return attrTokens(el).some((t) => NOISE_TOKEN_RE.test(t));
 }
 
+function keepNoiseContainer($: cheerio.CheerioAPI, el: Element, textLength = collapse($(el).text()).length): boolean {
+  if ($(el).find('h1').length > 0) return true;
+  if (textLength <= 600) return false;
+  let linkLength = 0;
+  $(el)
+    .find('a')
+    .each((_, node) => {
+      linkLength += collapse($(node).text()).length;
+    });
+  return linkLength < textLength * 0.5;
+}
+
+function pickDenseRoot($: cheerio.CheerioAPI): Element | null {
+  interface Candidate {
+    el: Element;
+    len: number;
+    depth: number;
+  }
+  const candidates: Candidate[] = [];
+  $('div, section, article, main').each((_, node) => {
+    const el = node as Element;
+    const len = collapse($(el).text()).length;
+    if (len < 200) return;
+    let depth = 0;
+    let cur: AnyNode | null = el;
+    while (cur && cur.parent) {
+      depth++;
+      cur = cur.parent as AnyNode;
+    }
+    candidates.push({ el, len, depth });
+  });
+  if (candidates.length === 0) return null;
+  let maxLen = 0;
+  for (const c of candidates) if (c.len > maxLen) maxLen = c.len;
+  const threshold = Math.max(200, maxLen * 0.65);
+  const eligible = candidates.filter((c) => c.len >= threshold);
+  eligible.sort((a, b) => b.depth - a.depth || b.len - a.len);
+  return eligible[0]?.el ?? null;
+}
+
 function navLabel($: cheerio.CheerioAPI, el: Element): string {
   return collapse($(el).text())
     .replace(/^(next|previous|prev)\s*[:：]\s*/i, '')
@@ -413,11 +456,11 @@ function downloadFormatFromUrl(rawUrl: string, hint = ''): 'pdf' | 'epub' | '' {
   }
   if (/\.pdf$/.test(pathname)) return 'pdf';
   if (/\.epub$/.test(pathname)) return 'epub';
-  if (/(^|[?&])(type|format|download)=(pdf|printable)(&|$)/.test(query)) return 'pdf';
-  if (/(^|[?&])(type|format|download)=epub(&|$)/.test(query)) return 'epub';
+  if (/(^|[?&])(type|format|attachtype|download)=[^&]*(pdf|printable)(&|$)/.test(query)) return 'pdf';
+  if (/(^|[?&])(type|format|attachtype|download)=[^&]*epub(&|$)/.test(query)) return 'epub';
   const h = hint.toLowerCase();
-  if (/application\/pdf/.test(h) || /(^|[^a-z])pdf([^a-z]|$)/.test(h)) return 'pdf';
-  if (/application\/epub/.test(h) || /(^|[^a-z])epub([^a-z]|$)/.test(h)) return 'epub';
+  if (/application\/pdf/.test(h) || /pdf/i.test(h)) return 'pdf';
+  if (/application\/epub/.test(h) || /epub/i.test(h)) return 'epub';
   return '';
 }
 
@@ -430,6 +473,7 @@ function discoverDownloads(rawHtml: string, baseUrl: string, manifest: SourceMan
     if (found.length >= MAX_DISCOVERED_DOWNLOADS) return;
     const url = resolveUrl(rawUrl, baseHref);
     if (!url) return;
+    if (stripHash(url) === stripHash(baseUrl)) return;
     const format = downloadFormatFromUrl(url, hint);
     if (!format) return;
     if (found.some((d) => d.format === format)) return;
@@ -460,6 +504,22 @@ function discoverDownloads(rawHtml: string, baseUrl: string, manifest: SourceMan
     const type = (el.attribs?.type || '').toLowerCase();
     if (/pdf|epub/.test(type)) add(el.attribs?.href, type);
   });
+  for (const name of ['data-matomoclick', 'data-download', 'data-download-url', 'data-file', 'data-url', 'data-href', 'data-pdf', 'data-epub']) {
+    for (const node of $('[' + name + ']').toArray()) {
+      if (found.length >= MAX_DISCOVERED_DOWNLOADS) break;
+      const el = node as Element;
+      const value = el.attribs?.[name] || '';
+      if (!value) continue;
+      const hint = `${value} ${collapse($(el).text())}`;
+      const urls = value.match(/https?:\/\/[^\s"'<>[\],]+/gi) ?? [];
+      if (urls.length > 0) {
+        for (const raw of urls) add(raw, hint);
+      } else {
+        const direct = value.trim();
+        if (direct.startsWith('/') || direct.startsWith('./') || direct.startsWith('../')) add(direct, hint);
+      }
+    }
+  }
   $('a[href]').each((_, node) => {
     if (found.length >= MAX_DISCOVERED_DOWNLOADS) return false;
     const el = node as Element;
@@ -501,6 +561,7 @@ function extractReadable(rawHtml: string, baseUrl: string, currentUrl: string): 
   const metaContent = (sel: string): string => collapse($(sel).attr('content') || '');
   const docTitle = collapse($('title').first().text());
   const ogTitle = metaContent('meta[property="og:title"]') || metaContent('meta[name="twitter:title"]');
+  const metaTitle = metaContent('meta[name="title"]') || metaContent('meta[property="og:title"]');
   const ogSite = metaContent('meta[property="og:site_name"]');
   const metaAuthor = metaContent('meta[name="author"]') || metaContent('meta[property="article:author"]');
   const prev = findNav($, 'prev', baseHref, currentUrl);
@@ -512,7 +573,7 @@ function extractReadable(rawHtml: string, baseUrl: string, currentUrl: string): 
   $('div, section, aside, nav, ul, ol').each((_, node) => {
     const el = node as Element;
     if (!hasNoiseToken(el)) return;
-    if ($(el).find('h1').length > 0) return;
+    if (keepNoiseContainer($, el)) return;
     $(el).remove();
   });
 
@@ -564,6 +625,12 @@ function extractReadable(rawHtml: string, baseUrl: string, currentUrl: string): 
       }
     }
     if (top && collapse($(top).text()).length >= 120) root = top;
+    const dense = pickDenseRoot($);
+    if (dense) {
+      const denseLen = collapse($(dense).text()).length;
+      const currentLen = root ? collapse($(root).text()).length : 0;
+      if (denseLen > Math.max(200, currentLen * 1.5)) root = dense;
+    }
   }
 
   const rootEl = root ? $(root) : $('body');
@@ -581,8 +648,8 @@ function extractReadable(rawHtml: string, baseUrl: string, currentUrl: string): 
     $(el).remove();
   });
 
-  let title = docTitle || ogTitle;
-  if (!title || /^(untitled|无标题|首页|home)$/i.test(title)) title = ogTitle || docTitle;
+  let title = ogTitle || metaTitle || docTitle;
+  if (!title || /^(untitled|无标题|首页|home)$/i.test(title)) title = metaTitle || ogTitle || docTitle;
   if (!title) title = collapse(rootEl.find('h1, h2').first().text());
   title = title.slice(0, 200);
 
@@ -692,7 +759,7 @@ async function renderPage(
   browser: BrowserManager,
   manifest: SourceManifest,
   href: string,
-): Promise<{ html: string; finalUrl: string }> {
+): Promise<{ html: string; finalUrl: string; title: string; textSample: string }> {
   try {
     return await browser.runHeadless(manifest.id, async (_context, page) => {
       const safe = await assertUrlAllowed(href);
@@ -705,7 +772,12 @@ async function renderPage(
       }
       const finalUrl = page.url();
       await assertUrlAllowed(finalUrl);
-      return { html: await page.content(), finalUrl };
+      const html = await page.content();
+      const title = await page.title().catch(() => '');
+      const textSample = await page
+        .evaluate(() => (document.body?.innerText || '').slice(0, 12000))
+        .catch(() => '');
+      return { html, finalUrl, title, textSample: textSample || '' };
     });
   } catch (err) {
     const se = toSourceError(err);
@@ -736,6 +808,15 @@ export async function readOnlinePage(
     throw new SourceError('URL_BLOCKED', '阅读地址不属于该书源声明的站点域名');
   }
   const href = targetUrl.href;
+  const cacheKey = `${manifest.id}|${href}`;
+  if (!opts.refresh) {
+    const cached = renderedPageCache.get(cacheKey);
+    const cacheTtl = loadPolicy().cacheTtlMs;
+    if (cached) {
+      if (cacheTtl > 0 && Date.now() - cached.fetchedAt <= cacheTtl) return cached;
+      renderedPageCache.delete(cacheKey);
+    }
+  }
   const profile: SourceProfile = {
     id: manifest.id,
     rps: manifest.rateLimit?.rps,
@@ -783,14 +864,21 @@ export async function readOnlinePage(
 
   if (shouldRender) {
     try {
+      await deps.http.waitForHostTurn(href, manifest.rateLimit?.rps);
       const rendered = await renderPage(deps.browser, manifest, href);
+      if (looksLikeVerificationText(rendered.title, rendered.textSample)) {
+        deps.http.noteExternalRisk(manifest.id, rendered.finalUrl || href, 'verify', '页面返回人机验证');
+        throw new SourceError('VERIFY_REQUIRED', '站点要求人机验证，请稍后再试或直接在浏览器中打开官网页面');
+      }
       const ex = extractReadable(rendered.html, rendered.finalUrl, href);
       if (ex.textLength < 600 && looksLikeLogin(ex, rendered.finalUrl, manifest)) {
         throw new SourceError('LOGIN_REQUIRED', '页面要求登录后才能阅读，请先打开官网登录');
       }
       if (isUsable(ex)) {
         const downloads = discoverDownloads(rendered.html, rendered.finalUrl, manifest);
-        return toResult(manifest, href, rendered.finalUrl, ex, 'rendered', downloads);
+        const result = toResult(manifest, href, rendered.finalUrl, ex, 'rendered', downloads);
+        renderedPageCache.set(cacheKey, result);
+        return result;
       }
       if (staticSource && staticUsable) return staticSource.result;
       throw new SourceError('PARSE', '未能从该页面提取到可读正文：页面可能需要登录、依赖脚本渲染，或结构无法识别');

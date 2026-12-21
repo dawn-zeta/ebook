@@ -5,7 +5,7 @@ import com.google.gson.JsonObject
 import java.io.File
 
 data class Policy(
-    var userAgent: String = "EBook/0.1.6-android (local personal reader)",
+    var userAgent: String = "EBook/0.1.3-android (local personal reader)",
     var defaultRps: Double = 1.0,
     var requestTimeoutMs: Int = 15000,
     var downloadTimeoutMs: Int = 120000,
@@ -33,7 +33,7 @@ data class Policy(
             obj.get("cacheTtlMs")?.takeIf { it.isJsonPrimitive }?.asLongOrNull()?.let { p.cacheTtlMs = it }
             obj.get("maxRetries")?.takeIf { it.isJsonPrimitive }?.asIntOrNull()?.let { p.maxRetries = it }
             obj.get("proxy")?.takeIf { it.isJsonPrimitive }?.asStringOrNull()?.let { p.proxy = it }
-            p.userAgent = cleanText(p.userAgent).ifBlank { "EBook/0.1.6-android (local personal reader)" }.take(300)
+            p.userAgent = cleanText(p.userAgent).ifBlank { "EBook/0.1.3-android (local personal reader)" }.take(300)
             p.defaultRps = p.defaultRps.coerceIn(0.05, 20.0)
             p.requestTimeoutMs = p.requestTimeoutMs.coerceIn(1000, 120000)
             p.downloadTimeoutMs = p.downloadTimeoutMs.coerceIn(5000, 600000)

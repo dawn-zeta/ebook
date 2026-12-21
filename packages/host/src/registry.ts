@@ -346,7 +346,9 @@ export class SourceRegistry {
         id: spec.id,
         kind: 'portal' as const,
         file,
-        runtime: new PortalRuntime(spec, this.browser),
+        runtime: new PortalRuntime(spec, this.browser, (url, kind, reason) =>
+          this.http.noteExternalRisk(spec.id, url, kind, reason),
+        ),
         errors: [],
         custom: false,
       };
@@ -383,7 +385,11 @@ export class SourceRegistry {
   }
 
   private buildCustomRuntime(spec: CustomSourceSpec, kind: CustomSourceKind): SourceRuntime {
-    return kind === 'rule' ? new RuleRuntime(spec as RuleSpec, this.http) : new PortalRuntime(spec as PortalSpec, this.browser);
+    return kind === 'rule'
+      ? new RuleRuntime(spec as RuleSpec, this.http)
+      : new PortalRuntime(spec as PortalSpec, this.browser, (url, riskKind, reason) =>
+          this.http.noteExternalRisk(spec.id, url, riskKind, reason),
+        );
   }
 
   private getEntry(sourceId: string): SourceEntry {

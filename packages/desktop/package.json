@@ -1,6 +1,6 @@
 {
   "name": "@ebook/desktop",
-  "version": "0.1.6",
+  "version": "0.1.3",
   "private": true,
   "scripts": {
     "stage": "node scripts/stage.mjs",
