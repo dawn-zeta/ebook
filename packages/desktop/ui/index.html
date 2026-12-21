@@ -1,0 +1,38 @@
+<!doctype html>
+<html lang="zh-CN">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>EBook</title>
+    <style>
+      html,
+      body {
+        height: 100%;
+        margin: 0;
+      }
+      body {
+        display: flex;
+        align-items: center;
+        justify-content: center;
+        background: #f6f3ec;
+        color: #2f4f45;
+        font-family: 'Microsoft YaHei', 'PingFang SC', system-ui, sans-serif;
+      }
+      #status {
+        max-width: 560px;
+        padding: 0 24px;
+        text-align: center;
+        font-size: 15px;
+        line-height: 1.9;
+        white-space: pre-wrap;
+        overflow-wrap: anywhere;
+      }
+      #status.error {
+        color: #b42318;
+      }
+    </style>
+  </head>
+  <body>
+    <div id="status">正在启动 EBook 本地服务…</div>
+  </body>
+</html>

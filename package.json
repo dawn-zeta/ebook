@@ -1,0 +1,26 @@
+{
+  "name": "ebook",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "workspaces": [
+    "packages/sdk",
+    "packages/host",
+    "packages/web",
+    "packages/desktop"
+  ],
+  "scripts": {
+    "dev:host": "node --watch packages/host/src/index.ts",
+    "dev:web": "npm run dev -w @ebook/web",
+    "build": "npm run build -w @ebook/web",
+    "start": "node packages/host/src/index.ts",
+    "typecheck": "tsc -p packages/sdk/tsconfig.json --noEmit && tsc -p packages/host/tsconfig.json --noEmit",
+    "desktop:stage": "node packages/desktop/scripts/stage.mjs",
+    "desktop:dev": "npm run dev -w @ebook/desktop",
+    "desktop:build": "npm run build && node packages/desktop/scripts/stage.mjs && npm run build -w @ebook/desktop"
+  },
+  "devDependencies": {
+    "@types/node": "^24.0.0",
+    "typescript": "^5.9.0"
+  }
+}

@@ -1,0 +1,14 @@
+{
+  "name": "@ebook/desktop",
+  "version": "0.1.0",
+  "private": true,
+  "scripts": {
+    "stage": "node scripts/stage.mjs",
+    "dev": "tauri dev",
+    "build": "tauri build",
+    "tauri": "tauri"
+  },
+  "devDependencies": {
+    "@tauri-apps/cli": "^2.13.1"
+  }
+}

@@ -1,0 +1,22 @@
+{
+  "id": "ucdrs",
+  "name": "全国图书馆参考咨询联盟（官网入口）",
+  "version": "0.1.0",
+  "type": "portal",
+  "description": "全国图书馆参考咨询联盟官方入口（实验性）：文献检索与文献传递需在官网内登录后自行操作，本软件仅提供托管浏览器登录入口。",
+  "homepage": "http://www.ucdrs.superlib.net/",
+  "license": "external",
+  "licenseNote": "文献传递服务受联盟规则与版权约束，本软件不抓取、不下载联盟内容",
+  "domains": ["www.ucdrs.superlib.net", "ucdrs.superlib.net", "book.ucdrs.superlib.net"],
+  "experimental": true,
+  "auth": {
+    "type": "browser-session",
+    "loginUrl": "http://www.ucdrs.superlib.net/",
+    "loginDomains": ["www.ucdrs.superlib.net", "ucdrs.superlib.net", "book.ucdrs.superlib.net"]
+  },
+  "search": {
+    "url": "http://www.ucdrs.superlib.net/",
+    "webOnly": true,
+    "note": "参考咨询联盟的检索与文献传递需在官网登录后进行，本软件仅提供官网登录入口"
+  }
+}

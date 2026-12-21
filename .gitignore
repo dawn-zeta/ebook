@@ -1,0 +1,15 @@
+node_modules/
+packages/web/dist/
+downloads/
+data/ebook.sqlite*
+data/sessions/
+data/profiles/
+data/sources-state.json
+data/policy.json
+data/backups/
+packages/desktop/src-tauri/target/
+packages/desktop/src-tauri/resources/
+packages/desktop/src-tauri/gen/
+*.log
+.DS_Store
+test/

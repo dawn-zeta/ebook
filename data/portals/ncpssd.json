@@ -1,0 +1,27 @@
+{
+  "id": "ncpssd",
+  "name": "国家哲学社会科学文献中心",
+  "version": "0.1.0",
+  "type": "portal",
+  "description": "国家哲学社会科学文献中心（ncpssd.org）官方文献检索入口（实验性）：检索论文/期刊等文献，登录后跳转官网查看或阅读全文；不抓取正文。",
+  "homepage": "https://www.ncpssd.org/",
+  "license": "external",
+  "licenseNote": "文献全文受站点权限与版权约束，仅提供检索与官网入口；部分全文需要登录并可能受机构权限限制",
+  "domains": ["www.ncpssd.org", "ncpssd.org"],
+  "experimental": true,
+  "auth": {
+    "type": "browser-session",
+    "loginUrl": "https://www.ncpssd.org/login",
+    "loginDomains": ["www.ncpssd.org", "ncpssd.org"]
+  },
+  "search": {
+    "url": "https://www.ncpssd.org/Literature/articlelist?sType=0&search={{queryB64}}&searchname={{nameB64}}&nav=0",
+    "queryTemplate": "(IKTE=\"{keyword}\" OR IKPYTE=\"{keyword}\" OR IKST=\"{keyword}\" OR IKET=\"{keyword}\" OR IKSE=\"{keyword}\")",
+    "nameTemplate": "题名/关键词=\"{keyword}\"",
+    "waitMs": 5000,
+    "resultSelector": "a[href*='/secure/details']",
+    "itemSelector": ".julei-list, li",
+    "titleSelector": "a:not(.house)",
+    "bookIdPattern": "params=([^&]+)"
+  }
+}

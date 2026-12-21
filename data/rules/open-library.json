@@ -1,0 +1,37 @@
+{
+  "id": "open-library",
+  "name": "Open Library（开放图书馆）",
+  "version": "1.0.0",
+  "type": "rule",
+  "description": "Internet Archive 旗下的开放图书馆书目检索，仅提供元数据与官网阅读/借阅跳转。",
+  "homepage": "https://openlibrary.org/",
+  "license": "metadata-only",
+  "licenseNote": "仅书目元数据；阅读或借阅请前往 Open Library 官网",
+  "domains": ["openlibrary.org", "covers.openlibrary.org"],
+  "rateLimit": { "rps": 0.5 },
+  "headers": { "Accept": "application/json" },
+  "auth": { "type": "none" },
+  "experimental": true,
+  "timeoutMs": 15000,
+  "search": {
+    "url": "https://openlibrary.org/search.json?q={{keyword}}&page={{page}}&limit=20&fields=key,title,author_name,cover_i,first_publish_year,language,subject",
+    "mode": "json",
+    "list": "$.docs[*]",
+    "total": "$.numFound",
+    "pageSize": 20
+  },
+  "fields": {
+    "id": "$.key",
+    "title": "$.title",
+    "authors": "$.author_name",
+    "cover": "$.cover_i",
+    "year": "$.first_publish_year",
+    "language": "$.language",
+    "description": "$.subject"
+  },
+  "templates": {
+    "cover": "https://covers.openlibrary.org/b/id/{value}-M.jpg",
+    "detail": "https://openlibrary.org{id}",
+    "reader": "https://openlibrary.org{id}"
+  }
+}

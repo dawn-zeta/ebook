@@ -1,0 +1,30 @@
+{
+  "id": "weread",
+  "name": "微信读书",
+  "version": "1.0.0",
+  "type": "portal",
+  "description": "通过微信读书官方网页检索书目，登录你自己的微信读书账号后在内置浏览器打开官方阅读页在线阅读；不抓取正文、不下载、不破解 DRM。",
+  "homepage": "https://weread.qq.com/",
+  "license": "external",
+  "licenseNote": "内容受版权保护，仅提供官方检索与在线阅读入口，需要登录你自己的微信读书账号",
+  "domains": ["weread.qq.com"],
+  "experimental": false,
+  "auth": {
+    "type": "browser-session",
+    "loginUrl": "https://weread.qq.com/",
+    "requiredCookies": ["wr_vid"],
+    "loginDomains": ["open.weixin.qq.com", "wx.qq.com", "weixin.qq.com"]
+  },
+  "search": {
+    "url": "https://weread.qq.com/web/search/global?keyword={{keyword}}",
+    "waitMs": 1500,
+    "json": {
+      "list": "books",
+      "id": "bookInfo.bookId",
+      "title": "bookInfo.title",
+      "author": "bookInfo.author",
+      "cover": "bookInfo.cover",
+      "url": "bookInfo.readerLink"
+    }
+  }
+}

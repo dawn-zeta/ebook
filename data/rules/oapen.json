@@ -1,0 +1,35 @@
+{
+  "id": "oapen",
+  "name": "OAPEN 开放获取图书",
+  "version": "0.1.0",
+  "type": "rule",
+  "description": "OAPEN 开放获取学术图书（实验性规则书源，使用 DSpace 7 公开检索接口；当前网络环境可能无法直连）。",
+  "homepage": "https://library.oapen.org/",
+  "license": "external",
+  "licenseNote": "开放获取图书，下载与许可条款请以 OAPEN 官网页面为准；本规则仅做检索跳转",
+  "domains": ["library.oapen.org"],
+  "rateLimit": { "rps": 0.5 },
+  "headers": { "Accept": "application/json" },
+  "auth": { "type": "none" },
+  "experimental": true,
+  "timeoutMs": 15000,
+  "search": {
+    "url": "https://library.oapen.org/server/api/discover/search/objects?query={{keyword}}&size=20&page={{page}}",
+    "mode": "json",
+    "list": "$._embedded.searchResult._embedded.objects[*]._embedded.indexableObject",
+    "total": "$._embedded.searchResult.page.totalElements",
+    "pageSize": 20
+  },
+  "fields": {
+    "id": "$.uuid",
+    "title": "$.metadata['dc.title'][0].value",
+    "authors": "$.metadata['dc.contributor.author'][*].value",
+    "year": "$.metadata['dc.date.issued'][0].value",
+    "language": "$.metadata['dc.language.iso'][0].value",
+    "description": "$.metadata['dc.description.abstract'][0].value"
+  },
+  "templates": {
+    "detail": "https://library.oapen.org/handle/{id}",
+    "reader": "https://library.oapen.org/handle/{id}"
+  }
+}

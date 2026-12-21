@@ -1,0 +1,20 @@
+{
+  "name": "@ebook/host",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "dependencies": {
+    "@fastify/static": "^11.0.0",
+    "cheerio": "^1.2.0",
+    "domhandler": "^5.0.3",
+    "esbuild": "^0.28.2",
+    "fastify": "^5.12.10",
+    "jsonpath-plus": "^11.3.0",
+    "lru-cache": "^11.6.4",
+    "playwright-core": "^1.66.1",
+    "quickjs-emscripten": "^0.32.0",
+    "socks": "^2.8.11",
+    "tough-cookie": "^6.1.1",
+    "undici": "^8.14.1"
+  }
+}

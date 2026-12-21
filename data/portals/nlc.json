@@ -1,0 +1,22 @@
+{
+  "id": "nlc",
+  "name": "国家数字图书馆（馆外访问入口）",
+  "version": "0.1.0",
+  "type": "portal",
+  "description": "国家图书馆/国家数字图书馆官方入口（实验性）：请在登录窗口中用本人读者卡登录，鉴权后在托管浏览器里访问官网资源；本软件不代理、不抓取受控内容。",
+  "homepage": "https://www.nlc.cn/",
+  "license": "external",
+  "licenseNote": "馆藏数字资源受图书馆许可协议约束，需本人读者证/账号登录并按官方规则使用",
+  "domains": ["www.nlc.cn", "nlc.cn", "read.nlc.cn", "opac.nlc.cn", "find.nlc.cn"],
+  "experimental": true,
+  "auth": {
+    "type": "browser-session",
+    "loginUrl": "https://www.nlc.cn/",
+    "loginDomains": ["www.nlc.cn", "nlc.cn", "read.nlc.cn"]
+  },
+  "search": {
+    "url": "https://www.nlc.cn/",
+    "webOnly": true,
+    "note": "国家数字图书馆的检索与馆外访问需在官网登录后进行，本软件提供登录窗口与官网入口"
+  }
+}

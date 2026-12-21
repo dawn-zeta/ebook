@@ -1,0 +1,22 @@
+{
+  "id": "shlib",
+  "name": "上海图书馆（馆外访问入口）",
+  "version": "0.1.0",
+  "type": "portal",
+  "description": "上海图书馆官方入口（实验性）：请在登录窗口中用本人读者证登录，鉴权后在托管浏览器里访问官网电子资源；本软件不代理、不抓取受控内容。",
+  "homepage": "https://www.library.sh.cn/",
+  "license": "external",
+  "licenseNote": "馆藏数字资源受图书馆许可协议约束，需本人读者证登录并按官方规则使用",
+  "domains": ["www.library.sh.cn", "library.sh.cn"],
+  "experimental": true,
+  "auth": {
+    "type": "browser-session",
+    "loginUrl": "https://www.library.sh.cn/",
+    "loginDomains": ["www.library.sh.cn", "library.sh.cn"]
+  },
+  "search": {
+    "url": "https://www.library.sh.cn/",
+    "webOnly": true,
+    "note": "上海图书馆的馆外访问需在官网登录读者证后进行，本软件提供登录窗口与官网入口"
+  }
+}
