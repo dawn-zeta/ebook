@@ -21,17 +21,17 @@
 | 可插拔书源 | 内置与自定义书源统一为可编辑、可替换、可删除、可导入/导出的书源：在「书源与登录」页内可直接编辑任意插件（`manifest.json` + TypeScript 入口）、规则或门户书源的完整定义，校验、测试搜索后保存立即生效；编辑内置书源会原地写回 `data/` 对应文件，新增规则/门户保存到 `data/custom/<id>.json`，新增插件保存到 `data/plugins/<id>/`；删除内置书源后可点「恢复内置书源」从随包种子找回 |
 | 请求策略 | 默认策略兜底 + 按书源单独分配限速、超时、重试、缓存、UA、代理；未单独设置的书源按默认策略执行；SSRF 防护、风控冷却 |
 | 备份与恢复 | 导出/导入默认策略与书源独立策略、启停状态、阅读进度与可选会话（明文或 scrypt + AES-256-GCM 加密） |
-| 检查更新 | 对照 GitHub Releases 最新版本，提供 Windows 安装包下载链接 |
+| 检查更新 | 对照 GitHub Releases 最新版本，在应用内下载并校验安装包（Windows 静默覆盖安装并自动重启，Android 调起系统安装界面） |
 | 三类书源 | TypeScript 插件（QuickJS 沙箱 + 子进程）、JSON 规则书源、托管浏览器门户书源 |
 
 ## 快速开始
 
 ### 方式一：Windows 桌面版（推荐）
 
-到 [GitHub Releases](https://github.com/dawn-zeta/ebook/releases/latest) 下载最新安装包（当前 `EBook_0.1.4_x64-setup.exe`，约 35 MB），双击安装即可，简体中文、按当前用户安装、无需管理员权限。
+到 [GitHub Releases](https://github.com/dawn-zeta/ebook/releases/latest) 下载最新安装包（当前 `EBook_0.1.5_x64-setup.exe`，约 35 MB），双击安装即可，简体中文、按当前用户安装、无需管理员权限。
 
 - 桌面端数据位置：`%LOCALAPPDATA%\com.ebook.desktop\data`（启动时同步随包内置书源：首次安装或升级会整体复制种子；之后按内容哈希增量更新——用户未改动过的内置文件随新版本自动更新，编辑/替换过的文件不覆盖，主动删除的书源不复活；页面顶部「恢复内置书源」可整体找回），日志在 `%LOCALAPPDATA%\com.ebook.desktop\logs\host.log`，下载的电子书在 `%USERPROFILE%\Downloads\EBook`。
-- 应用内「检查更新」页会自动查询最新版本；点击下载后由系统浏览器打开安装包链接，覆盖安装不会丢失本地配置与图书。
+- 应用内「检查更新」页会自动查询最新版本；点击「下载并安装」后在应用内下载并校验安装包，Windows 端自动静默覆盖安装并重启，Android 端调起系统安装界面，全程不依赖浏览器，覆盖安装不会丢失本地配置与图书。
 - 壳优先复用 8787 端口上已运行的 EBook 宿主，否则用随包 `node.exe` 拉起宿主（端口被占用时自动选空闲端口，也可用 `EBOOK_PORT` 指定）；退出时宿主随之优雅退出。
 
 ### 方式二：源码运行
@@ -133,7 +133,7 @@ npm run desktop:build   # 完整打包，产物在 packages/desktop/src-tauri/ta
 ```text
 packages/
 ├─ sdk/src/index.ts        # 书源 SDK 类型
-├─ host/src/               # Fastify 宿主：index / config / registry / custom-sources / plugin-spec / http-client / update /
+├─ host/src/               # Fastify 宿主：index / config / registry / custom-sources / plugin-spec / http-client / update / updater /
 │                          #   plugin-runner / rule-source / portal-source / online-reader /
 │                          #   browser-manager / browser-detect / downloader / db / policy / session-store / backup
 ├─ web/src/                # Vue 3 前端（搜索/图书馆/下载/书源/策略/备份/检查更新/阅读器）
@@ -142,7 +142,7 @@ data/                      # plugins/、rules/、portals/、custom/、ebook.sqli
 downloads/                 # 下载的电子书（按书源分目录）
 ```
 
-运行时文件（数据库、会话、profiles、状态、策略、浏览器配置、备份、自定义书源、下载以及桌面壳的内置书源同步记录 `data/.seed-manifest.json`）均在 `.gitignore` 中忽略；彻底重置可删除这些文件并保留 `data/{plugins,rules,portals}`。
+运行时文件（数据库、会话、profiles、状态、策略、浏览器配置、备份、自定义书源、更新安装包 `data/updates/`、下载以及桌面壳的内置书源同步记录 `data/.seed-manifest.json`）均在 `.gitignore` 中忽略；彻底重置可删除这些文件并保留 `data/{plugins,rules,portals}`。
 
 ## 请求策略与安全
 
@@ -153,7 +153,7 @@ downloads/                 # 下载的电子书（按书源分目录）
 - SSRF 防护：默认拒绝内网/回环/链路本地地址并校验 DNS 结果，重定向逐跳校验且跨源剥离凭据。
 - 下载安全：单文件上限 512 MB，拒绝将 HTML/JSON 错误页当作电子书，文件名清洗并限制在下载目录内。
 - 本机接口防护：仅监听 `127.0.0.1`，写操作校验 `Origin` 为本机页面。
-- 检查更新仅请求 GitHub 公共 Releases 接口（结果缓存 5 分钟，页面按钮可强制刷新），遵循默认策略中的代理；点击外部链接时，桌面端通过系统浏览器打开。
+- 检查更新仅请求 GitHub 公共 Releases 接口（结果缓存 5 分钟，页面按钮可强制刷新），遵循默认策略中的代理；安装包在应用内下载并校验大小与 SHA-256，Windows 下载完成后自动关闭应用、静默覆盖安装并重启，Android 下载 APK 后调起系统安装界面；打开发布页等外部链接时，桌面端通过系统浏览器打开。
 
 ## 登录与阅读
 
@@ -170,7 +170,10 @@ downloads/                 # 下载的电子书（按书源分目录）
 | --- | --- |
 | `GET /api/health` | 健康检查（版本、浏览器可用性、当前可见窗口） |
 | `GET /api/update/check?force=1` | 检查更新（对照 GitHub Releases 最新版本与安装包资产；`force=1` 忽略缓存） |
-| `POST /api/system/open-external` | 调用系统浏览器打开 GitHub 发布相关链接（桌面版使用，仅允许 GitHub 域名） |
+| `GET /api/update/download` | 查询应用内更新下载状态（进度、校验、错误） |
+| `POST /api/update/download` | 开始应用内下载并校验最新安装包，保存到应用数据目录 `updates/` |
+| `POST /api/update/install` | 安装已下载并校验的安装包（Windows 静默覆盖安装并重启；Android 调起系统安装界面，未授权时引导开启「安装未知应用」） |
+| `POST /api/system/open-external` | 调用系统浏览器打开 GitHub 发布页等外部链接（仅允许 GitHub 域名；下载安装不再经浏览器） |
 | `GET /api/search?q=&page=` | 聚合搜索（等待全部书源完成后一次性返回） |
 | `GET /api/search/stream?q=&page=` | 流式聚合搜索（NDJSON：`start` 含全部书源 → 每个书源完成即推送一条 `source`，含状态与书目 → 最后 `done`） |
 | `POST /api/downloads` / `GET /api/downloads` / `POST /api/downloads/:id/retry` | 下载任务管理；`POST` 支持 `{ bookId, format }`，也支持 `{ sourceId, format, url, title?, authors?, filename?, bookId? }` 直接下载在线阅读页发现的直链（校验书源域名并持久化直链以便重试） |

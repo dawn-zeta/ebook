@@ -297,6 +297,28 @@ export interface UpdateAsset {
   name: string;
   downloadUrl: string;
   size: number | null;
+  sha256?: string | null;
+}
+
+export type UpdateDownloadStatus = 'idle' | 'downloading' | 'verifying' | 'done' | 'error';
+
+export interface UpdateDownloadState {
+  platform?: string;
+  status: UpdateDownloadStatus;
+  version: string;
+  assetName: string;
+  bytes: number;
+  totalBytes: number | null;
+  percent: number;
+  error: string | null;
+  updatedAt: number;
+  downloadedAt: number | null;
+}
+
+export interface UpdateInstallResult {
+  installing: boolean;
+  needsPermission?: boolean;
+  message: string;
 }
 
 export interface UpdateInfo {

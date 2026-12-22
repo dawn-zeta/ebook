@@ -22,6 +22,7 @@ import {
 } from './policy.ts';
 import { exportBackup, parseBackup } from './backup.ts';
 import { checkForUpdate } from './update.ts';
+import { UpdateUpdater } from './updater.ts';
 import { openExternalUrl } from './open-external.ts';
 
 const MIME: Record<string, string> = {
@@ -106,6 +107,7 @@ async function main(): Promise<void> {
   const sessions = new SessionStore();
   const http = new HttpClient(sessions);
   const browser = new BrowserManager();
+  const updater = new UpdateUpdater(http);
   const registry = new SourceRegistry({ sessions, http, browser });
   const downloader = new Downloader({ db, http, registry, browser });
 
@@ -152,8 +154,16 @@ async function main(): Promise<void> {
   app.get('/api/update/check', async (request) => {
     const q = request.query as { force?: string };
     const force = q.force === '1' || q.force === 'true';
-    return { update: await checkForUpdate(http, force) };
+    const update = await checkForUpdate(http, force);
+    updater.remember(update);
+    return { update };
   });
+
+  app.get('/api/update/download', async () => ({ download: updater.getState() }));
+
+  app.post('/api/update/download', async () => ({ download: await updater.startDownload() }));
+
+  app.post('/api/update/install', async () => updater.install());
 
   app.post('/api/system/open-external', async (request) => {
     const body = bodyAs<{ url: string }>(request);

@@ -6,10 +6,12 @@ export interface UpdateAsset {
   name: string;
   downloadUrl: string;
   size: number | null;
+  sha256: string | null;
 }
 
 export interface UpdateInfo {
   repo: string;
+  platform: string;
   currentVersion: string;
   latestVersion: string;
   updateAvailable: boolean;
@@ -83,6 +85,12 @@ function safeHttpUrl(raw: unknown): string {
   }
 }
 
+function parseDigestSha256(raw: unknown): string | null {
+  if (typeof raw !== 'string') return null;
+  const m = /^sha256:([0-9a-f]{64})$/i.exec(raw.trim());
+  return m ? m[1].toLowerCase() : null;
+}
+
 function pickAsset(rawAssets: unknown): UpdateAsset | null {
   if (!Array.isArray(rawAssets)) return null;
   const candidates = rawAssets
@@ -91,6 +99,7 @@ function pickAsset(rawAssets: unknown): UpdateAsset | null {
       name: typeof a.name === 'string' ? a.name.trim() : '',
       downloadUrl: safeHttpUrl(a.browser_download_url),
       size: typeof a.size === 'number' && Number.isFinite(a.size) && a.size > 0 ? a.size : null,
+      sha256: parseDigestSha256(a.digest),
     }))
     .filter((a) => a.name && a.downloadUrl);
   const chosen =
@@ -115,6 +124,7 @@ function releasePageUrl(): string {
 function noReleaseInfo(now: number): UpdateInfo {
   return {
     repo: UPDATE_REPO,
+    platform: 'desktop',
     currentVersion: APP_VERSION,
     latestVersion: '',
     updateAvailable: false,
@@ -176,6 +186,7 @@ export async function checkForUpdate(http: HttpClient, force = false): Promise<U
   const pageUrl = releasePageUrl();
   const info: UpdateInfo = {
     repo: UPDATE_REPO,
+    platform: 'desktop',
     currentVersion: APP_VERSION,
     latestVersion,
     updateAvailable: latestVersion ? compareVersions(latestVersion, APP_VERSION) > 0 : false,

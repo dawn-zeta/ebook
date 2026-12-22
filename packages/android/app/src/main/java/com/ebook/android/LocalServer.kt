@@ -119,6 +119,15 @@ class LocalServer(
             path == "/api/update/check" && req.method == "GET" ->
                 writeJson(out, 200, obj("update", updateManager.check(query["force"] == "1" || query["force"] == "true")))
 
+            path == "/api/update/download" && req.method == "GET" ->
+                writeJson(out, 200, obj("download", updateManager.downloadState()))
+
+            path == "/api/update/download" && req.method == "POST" ->
+                writeJson(out, 200, obj("download", updateManager.startDownload()))
+
+            path == "/api/update/install" && req.method == "POST" ->
+                writeJson(out, 200, updateManager.install())
+
             path == "/api/system/open-external" && req.method == "POST" -> openExternal(body, out)
 
             path == "/api/sources" && req.method == "GET" -> writeJson(out, 200, JsonObject().apply {

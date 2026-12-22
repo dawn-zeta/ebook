@@ -8,6 +8,7 @@ data/sources-state.json
 data/policy.json
 data/browser.json
 data/backups/
+data/updates/
 data/custom/
 packages/desktop/src-tauri/target/
 packages/desktop/src-tauri/resources/

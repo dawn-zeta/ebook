@@ -36,6 +36,7 @@ export const SEED_DIR = process.env.EBOOK_SEED_DIR ? path.resolve(process.env.EB
 export const SESSION_DIR = path.join(DATA_DIR, 'sessions');
 export const PROFILE_DIR = path.join(DATA_DIR, 'profiles');
 export const BACKUP_DIR = path.join(DATA_DIR, 'backups');
+export const UPDATE_DIR = path.join(DATA_DIR, 'updates');
 export const DB_PATH = path.join(DATA_DIR, 'ebook.sqlite');
 export const STATE_PATH = path.join(DATA_DIR, 'sources-state.json');
 export const POLICY_PATH = path.join(DATA_DIR, 'policy.json');

@@ -32,7 +32,7 @@ class MainActivity : Activity() {
         registry = SourceRegistry(assets, filesDir, httpClient, policyStore, db, OnlineReader(httpClient))
         downloader = Downloader(db, filesDir, registry, httpClient, policyStore)
         backupManager = BackupManager(filesDir, db, registry, policyStore)
-        updateManager = UpdateManager(httpClient)
+        updateManager = UpdateManager(this, httpClient)
         server = LocalServer(this, assets, filesDir, registry, db, policyStore, downloader, backupManager, updateManager)
         server.start()
 

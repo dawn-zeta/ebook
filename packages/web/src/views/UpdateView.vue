@@ -1,6 +1,14 @@
 <script setup lang="ts">
-import { computed, onMounted, ref } from 'vue';
-import { api, errorMessage, formatBytes, formatTime, type UpdateInfo } from '../api';
+import { computed, onBeforeUnmount, onMounted, ref } from 'vue';
+import {
+  api,
+  errorMessage,
+  formatBytes,
+  formatTime,
+  type UpdateDownloadState,
+  type UpdateInfo,
+  type UpdateInstallResult,
+} from '../api';
 
 interface TauriInternals {
   invoke?: (cmd: string, args?: Record<string, unknown>) => Promise<unknown>;
@@ -9,7 +17,15 @@ interface TauriInternals {
 const info = ref<UpdateInfo | null>(null);
 const loading = ref(false);
 const error = ref('');
+const download = ref<UpdateDownloadState | null>(null);
+const starting = ref(false);
+const installing = ref(false);
+const autoInstall = ref(false);
+const actionError = ref('');
+const installMessage = ref('');
 const isAndroid = computed(() => info.value?.platform === 'android');
+
+let pollTimer: number | undefined;
 
 async function openExternal(url: string) {
   const tauri = (window as unknown as { __TAURI_INTERNALS__?: TauriInternals }).__TAURI_INTERNALS__;
@@ -24,6 +40,127 @@ async function openExternal(url: string) {
   window.open(url, '_blank', 'noopener,noreferrer');
 }
 
+function stopPolling() {
+  if (pollTimer !== undefined) {
+    window.clearInterval(pollTimer);
+    pollTimer = undefined;
+  }
+}
+
+function startPolling() {
+  if (pollTimer !== undefined) return;
+  pollTimer = window.setInterval(() => void refreshDownload(), 600);
+}
+
+const activeDownload = computed<UpdateDownloadState | null>(() => {
+  const d = download.value;
+  if (!d) return null;
+  if (d.status === 'idle') return d;
+  const asset = info.value?.asset;
+  if (!asset) return null;
+  if (d.assetName && d.assetName !== asset.name) return null;
+  if (d.version && info.value?.latestVersion && d.version !== info.value.latestVersion) return null;
+  return d;
+});
+
+const downloading = computed(() => {
+  const status = activeDownload.value?.status;
+  return status === 'downloading' || status === 'verifying';
+});
+
+const downloadDone = computed(() => activeDownload.value?.status === 'done');
+
+const downloadErrorText = computed(() => {
+  const d = activeDownload.value;
+  return d?.status === 'error' ? d.error || '下载安装包失败' : '';
+});
+
+const displayPercent = computed(() => {
+  const d = activeDownload.value;
+  if (!d) return 0;
+  if (d.status === 'done' || d.status === 'verifying') return 100;
+  if (d.totalBytes && d.totalBytes > 0) {
+    return Math.max(0, Math.min(100, Math.round((d.bytes / d.totalBytes) * 100)));
+  }
+  return d.percent || 0;
+});
+
+const primaryDisabled = computed(() => starting.value || installing.value || downloading.value);
+
+const primaryText = computed(() => {
+  if (installing.value) return isAndroid.value ? '正在调起安装…' : '正在安装并重启…';
+  if (starting.value) return '准备下载…';
+  const d = activeDownload.value;
+  if (d?.status === 'downloading') return `正在下载 ${displayPercent.value}%…`;
+  if (d?.status === 'verifying') return '正在校验安装包…';
+  if (d?.status === 'done') return isAndroid.value ? '立即安装 APK' : '立即安装并重启';
+  if (d?.status === 'error') return '重新下载并安装';
+  const size = info.value?.asset?.size ? `（${formatBytes(info.value.asset.size)}）` : '';
+  return `下载并安装${isAndroid.value ? ' Android 安装包' : ' Windows 安装包'}${size}`;
+});
+
+async function refreshDownload() {
+  try {
+    const data = await api<{ download: UpdateDownloadState }>('/api/update/download');
+    download.value = data.download;
+    if (data.download.status === 'downloading' || data.download.status === 'verifying') {
+      startPolling();
+    } else {
+      stopPolling();
+      if (data.download.status === 'done' && autoInstall.value) {
+        autoInstall.value = false;
+        await installNow();
+      }
+    }
+  } catch (err) {
+    stopPolling();
+    if (downloading.value) actionError.value = errorMessage(err);
+  }
+}
+
+async function startDownload(installAfter: boolean) {
+  if (!info.value?.asset) return;
+  actionError.value = '';
+  installMessage.value = '';
+  installing.value = false;
+  starting.value = true;
+  autoInstall.value = installAfter;
+  try {
+    const data = await api<{ download: UpdateDownloadState }>('/api/update/download', { method: 'POST' });
+    download.value = data.download;
+    if (data.download.status === 'downloading' || data.download.status === 'verifying') startPolling();
+    await refreshDownload();
+  } catch (err) {
+    autoInstall.value = false;
+    actionError.value = errorMessage(err);
+  } finally {
+    starting.value = false;
+  }
+}
+
+async function installNow() {
+  if (installing.value) return;
+  installing.value = true;
+  actionError.value = '';
+  installMessage.value = '';
+  try {
+    const data = await api<UpdateInstallResult>('/api/update/install', { method: 'POST' });
+    installMessage.value = data.message || '';
+    if (!data.installing || isAndroid.value) installing.value = false;
+  } catch (err) {
+    installing.value = false;
+    actionError.value = errorMessage(err);
+  }
+}
+
+async function primaryAction() {
+  if (downloadDone.value) {
+    await installNow();
+    return;
+  }
+  await startDownload(true);
+}
+
 async function check(force: boolean) {
   if (loading.value) return;
   loading.value = true;
@@ -31,6 +168,12 @@ async function check(force: boolean) {
   try {
     const data = await api<{ update: UpdateInfo }>(`/api/update/check${force ? '?force=1' : ''}`);
     info.value = data.update;
+    if (force) {
+      actionError.value = '';
+      installMessage.value = '';
+      if (!installing.value) autoInstall.value = false;
+    }
+    await refreshDownload();
   } catch (err) {
     error.value = errorMessage(err);
   } finally {
@@ -39,6 +182,7 @@ async function check(force: boolean) {
 }
 
 onMounted(() => void check(false));
+onBeforeUnmount(stopPolling);
 </script>
 
 <template>
@@ -82,7 +226,7 @@ onMounted(() => void check(false));
             target="_blank"
             rel="noopener noreferrer"
             @click.prevent="openExternal(info.releasePageUrl)"
-          >打开 Releases 页面</a>
+          >打开发布页面</a>
         </div>
       </section>
 
@@ -104,14 +248,12 @@ onMounted(() => void check(false));
           发布标题：{{ info.releaseName }}
         </div>
         <div class="row">
-          <a
+          <button
             v-if="info.asset"
             class="btn btn-primary"
-            :href="info.asset.downloadUrl"
-            target="_blank"
-            rel="noopener noreferrer"
-            @click.prevent="openExternal(info.asset!.downloadUrl)"
-          >下载{{ isAndroid ? ' Android 安装包' : ' Windows 安装包' }}<span v-if="info.asset.size">（{{ formatBytes(info.asset.size) }}）</span></a>
+            :disabled="primaryDisabled"
+            @click="primaryAction"
+          >{{ primaryText }}</button>
           <a
             class="btn"
             :class="{ 'btn-primary': !info.asset }"
@@ -121,10 +263,40 @@ onMounted(() => void check(false));
             @click.prevent="openExternal(info.releaseUrl)"
           >打开发布页面</a>
         </div>
+
+        <div v-if="info.asset && (downloading || downloadDone || downloadErrorText)" class="update-download">
+          <template v-if="downloading">
+            <div class="progress">
+              <div
+                v-if="activeDownload?.status === 'downloading' && !(activeDownload.totalBytes && activeDownload.totalBytes > 0)"
+                class="progress-bar indeterminate"
+              ></div>
+              <div v-else class="progress-bar" :style="{ width: `${displayPercent}%` }"></div>
+            </div>
+            <div class="small muted">
+              <template v-if="activeDownload?.status === 'verifying'">正在校验安装包完整性（SHA-256）…</template>
+              <template v-else>
+                正在应用内下载安装包：{{ formatBytes(activeDownload?.bytes) }} /
+                {{ activeDownload?.totalBytes ? formatBytes(activeDownload.totalBytes) : '未知大小' }}
+                （{{ displayPercent }}%）
+              </template>
+            </div>
+          </template>
+          <div v-else-if="downloadDone" class="ok-box small">安装包已在应用内下载并校验完成。</div>
+          <div v-else-if="downloadErrorText" class="error-box small">{{ downloadErrorText }}</div>
+        </div>
+
+        <div v-if="actionError" class="error-box">{{ actionError }}</div>
+        <div v-if="installMessage" class="info-box small">{{ installMessage }}</div>
+
         <div v-if="info.asset" class="small muted">
           文件名：<span class="mono">{{ info.asset.name }}</span> ·
-          <template v-if="isAndroid">点击后由系统浏览器打开 GitHub 下载链接，下载 APK 后安装即可升级，本地书源、配置与已下载的图书会保留。</template>
-          <template v-else>点击后由系统浏览器打开 GitHub 下载链接，下载完成后运行安装包即可覆盖升级，本地配置与已下载的图书会保留。</template>
+          <template v-if="isAndroid">
+            点击后直接在应用内下载 APK 并校验，完成后自动调起系统安装界面；首次安装可能需要在系统设置中允许 EBook 安装未知应用，本地书源、配置与已下载的图书会保留。
+          </template>
+          <template v-else>
+            点击后直接在应用内下载并校验安装包，完成后自动覆盖安装并重启应用，无需打开浏览器；本地配置与已下载的图书会保留。
+          </template>
         </div>
         <div v-else class="info-box small">该发布暂未附带可用的{{ isAndroid ? ' Android 安装包' : ' Windows 安装包' }}，可打开发布页面查看详情。</div>
         <div v-if="info.notes" class="notes-box">
@@ -161,9 +333,9 @@ onMounted(() => void check(false));
       <ul>
         <li>检查更新由本地宿主请求 GitHub 公共接口 <span class="mono">/repos/{{ info?.repo || 'dawn-zeta/ebook' }}/releases/latest</span>，无需登录，也不会上传任何本地数据。</li>
         <li>结果在宿主机内存中缓存 5 分钟；点击「检查更新」会忽略缓存重新查询。</li>
-        <li>如访问 GitHub 较慢或失败，可在「请求策略」的默认策略中配置代理后重试；点击下载会调用系统浏览器打开对应的安装包链接。</li>
-        <li v-if="isAndroid">新的 Android 安装包为 APK，安装升级后本地书源、阅读进度与下载的图书保持不变。</li>
-        <li v-else>新版本安装包为 Windows x64 安装程序（NSIS），覆盖安装后本地书源、阅读进度与下载的图书保持不变。</li>
+        <li>如访问 GitHub 较慢或失败，可在「请求策略」的默认策略中配置代理后重试；安装包会在应用内下载并校验大小与 SHA-256，无需打开浏览器。</li>
+        <li v-if="isAndroid">下载完成后自动调起系统安装界面；若提示未授权，请在系统设置中允许 EBook 安装未知应用后返回重试。升级后本地书源、阅读进度与下载的图书保持不变。</li>
+        <li v-else>新版本安装包为 Windows x64 安装程序（NSIS），下载校验完成后自动关闭当前应用、静默覆盖安装并重新启动，本地书源、阅读进度与下载的图书保持不变。</li>
       </ul>
     </section>
   </div>
@@ -193,6 +365,12 @@ onMounted(() => void check(false));
 .version-line .arrow {
   color: var(--accent);
   font-weight: 700;
+}
+
+.update-download {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
 }
 
 .notes-box {

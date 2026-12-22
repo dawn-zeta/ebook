@@ -1,6 +1,6 @@
 [package]
 name = "ebook-desktop"
-version = "0.1.4"
+version = "0.1.5"
 description = "EBook 本地电子书搜索与阅读桌面端"
 edition = "2021"
 
